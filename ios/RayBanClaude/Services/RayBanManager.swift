@@ -67,7 +67,91 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     func logGesture(_ line: String) {
         print("[Glasses] \(line)")
         gestureLog.insert("\(Self.logTimeFormat.string(from: Date()))  \(line)", at: 0)
-        if gestureLog.count > 40 { gestureLog.removeLast(gestureLog.count - 40) }
+        if gestureLog.count > 150 { gestureLog.removeLast(gestureLog.count - 150) }
+    }
+
+    /// Input events received since the app started (0 with "Inputs state: active" = the glasses send nothing)
+    @Published private(set) var gestureEventCount = 0
+    /// Single tap pauses the session (system gesture) → resume at once and treat it as "listen"
+    var tapToTalk = true
+    /// Test: keep the camera stream running while gestures are on (Meta's sample only uses inputs next to a running camera)
+    var keepCameraForGestures = false {
+        didSet {
+            guard keepCameraForGestures != oldValue else { return }
+            logGesture("Keep camera for gestures: \(keepCameraForGestures ? "on" : "off")")
+            if keepCameraForGestures {
+                if gesturesEnabled, deviceSession != nil { prepareCapture() }
+            } else if camera != nil {
+                scheduleIdleStop()
+            }
+        }
+    }
+    private var resumeTask: Task<Void, Never>?
+    private var lastTapTalkAt: Date = .distantPast
+    private var lastDonChangeAt: Date = .distantPast
+    private var recentResumes: [Date] = []
+    private var keepCameraRestarts = 0
+    private var inputsAfterStream = false
+    private var inputsActiveSince: Date?
+    private var eventsAtAttach = 0
+
+    /// One line that says in which setup the app runs – needed to read the gesture log
+    private func logEnvironment(_ session: DeviceSession) {
+        let mwdat = Bundle.main.object(forInfoDictionaryKey: "MWDAT") as? [String: Any]
+        let appID = (mwdat?["MetaAppID"] as? String) ?? ""
+        let devMode = appID.isEmpty || appID == "0" || appID.hasPrefix("$(")
+        let sdkBundle = Bundle.allFrameworks.first { $0.bundleURL.lastPathComponent == "MWDATCore.framework" }
+        let sdk = (sdkBundle?.object(forInfoDictionaryKey: "CFBundleShortVersionString") as? String) ?? "?"
+        let device = session.device
+        let type = device.map { Self.modelName($0.deviceType()) } ?? "?"
+        let compat = device.map { "\($0.compatibility())" } ?? "?"
+        logGesture("Env: SDK \(sdk) · \(devMode ? "Developer Mode (no MetaAppID)" : "MetaAppID set (attestation)") · bundle \(Bundle.main.bundleIdentifier ?? "?") · \(type) · compat \(compat)")
+    }
+
+    private var contextLabel: String {
+        "camera \(camera == nil ? "off" : (isRunning ? "streaming" : "starting")) · audio \(AudioSessionManager.shared.currentRouteLabel) · wear \(lastDonState ?? "?")"
+    }
+
+    // MARK: SDK log file (the SDK writes its own log – shows what the glasses really answer)
+
+    /// Last lines of the SDK's own log that concern inputs, capabilities and the session.
+    /// Runs off the main thread; returns a note if the SDK wrote no file.
+    nonisolated static func sdkLogTail(maxLines: Int = 60) async -> [String] {
+        await Task.detached(priority: .utility) { readSDKLogTail(maxLines: maxLines) }.value
+    }
+
+    private nonisolated static func readSDKLogTail(maxLines: Int) -> [String] {
+        let fm = FileManager.default
+        let home = URL(fileURLWithPath: NSHomeDirectory())
+        var found: [URL] = []
+        for sub in ["Library", "Documents", "tmp"] {
+            guard let walker = fm.enumerator(at: home.appendingPathComponent(sub), includingPropertiesForKeys: nil) else { continue }
+            while let url = walker.nextObject() as? URL {
+                if url.lastPathComponent.hasPrefix("MetaWearablesDAT") { found.append(url) }
+            }
+        }
+        guard !found.isEmpty else { return ["SDK log file (MetaWearablesDAT*.log) not found in the app sandbox"] }
+        func modified(_ url: URL) -> Date {
+            let attributes = try? fm.attributesOfItem(atPath: url.path)
+            return (attributes?[.modificationDate] as? Date) ?? .distantPast
+        }
+        let newest = found.max { modified($0) < modified($1) } ?? found[0]
+        guard let handle = try? FileHandle(forReadingFrom: newest) else {
+            return ["SDK log not readable: \(newest.lastPathComponent)"]
+        }
+        defer { try? handle.close() }
+        let size: UInt64 = (try? handle.seekToEnd()) ?? 0
+        let window: UInt64 = 400_000
+        try? handle.seek(toOffset: size > window ? size - window : 0)
+        let data: Data = (try? handle.readToEnd()) ?? Data()
+        let text = String(decoding: data, as: UTF8.self)
+        let keys = ["input", "capabilit", "session", "dwa", "denied", "permission", "unauthor", "captouch"]
+        let lines = text.split(separator: "\n").filter { line in
+            let lower = line.lowercased()
+            return keys.contains { lower.contains($0) }
+        }
+        let tail = lines.suffix(maxLines).map { String($0.prefix(300)) }
+        return ["SDK log \(newest.lastPathComponent) (\(size) bytes), \(tail.count) matching lines:"] + tail
     }
 
     /// Manually or automatically rebuild the gesture link (inputs only, session stays)
@@ -363,6 +447,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// After the grace period without another photo: release the camera (and the session too, without gestures)
     private func scheduleIdleStop() {
         idleStopTask?.cancel()
+        // Test mode: the camera stays on next to the gestures
+        if keepCameraForGestures, gesturesEnabled { return }
         idleStopTask = Task { [weak self, cameraKeepAlive] in
             try? await Task.sleep(nanoseconds: cameraKeepAlive)
             guard !Task.isCancelled, let self, self.isArmed else { return }
@@ -501,9 +587,17 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         session.statePublisher.listen { [weak self] state in
             Task { @MainActor [weak self] in self?.handle(sessionState: state, of: session) }
         }.store(in: sessionTokens)
+        // Session errors were never observed before – a refused capability would have been invisible
+        session.errorPublisher.listen { [weak self] error in
+            Task { @MainActor [weak self] in
+                guard let self, self.deviceSession === session else { return }
+                self.logGesture("Session error: \(error) – \(error.localizedDescription)")
+            }
+        }.store(in: sessionTokens)
         do {
             try session.start()
         } catch {
+            logGesture("Session start failed: \(error) – \(error.localizedDescription)")
             teardown(status: .error(describe(error)))
             await handleUpdateRequirement(error)
             return nil
@@ -515,7 +609,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             return nil
         }
         sessionStartedAt = Date()
+        keepCameraRestarts = 0
         observeDevice(session.device)
+        logGesture("Session started (state \(session.state))")
+        logEnvironment(session)
 
         // 3. Gestures – independent of the photo, which may already be waiting
         if gesturesEnabled { scheduleInputsAttach(to: session, waitForDevice: true) }
@@ -609,6 +706,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .streaming:
             isRunning = true
             connectionStatus = .connected
+            if gesturesEnabled, keepCameraForGestures, !inputsAfterStream {
+                inputsAfterStream = true
+                reattachGestures(reason: "camera is streaming")
+            }
         case .paused:
             // Tapped the touchpad once → stream paused; don't restart
             connectionStatus = .error(Self.pausedMessage)
@@ -620,6 +721,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 // Ended externally (e.g. temple closed) → tear down the camera, the next photo restarts it
                 let status = connectionStatus.isReady || connectionStatus == .connecting ? restingStatus : connectionStatus
                 if keepsSession { stopCamera(status: status) } else { teardown(status: status) }
+                restartKeptCamera()
             } else if connectionStatus == .connecting || connectionStatus == .connected {
                 connectionStatus = .disconnected
             }
@@ -674,8 +776,22 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         sessionAttempt += 1
     }
 
+    /// Test mode: the stream ended on its own – bring it back a few times, not forever
+    private func restartKeptCamera() {
+        guard keepCameraForGestures, gesturesEnabled, isArmed, !isSuspended, !sessionPaused,
+              deviceSession != nil, keepCameraRestarts < 3 else { return }
+        keepCameraRestarts += 1
+        logGesture("Kept camera stopped – restart \(keepCameraRestarts)/3")
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 2_000_000_000)
+            guard let self, self.keepCameraForGestures, self.camera == nil, !self.sessionPaused else { return }
+            self.prepareCapture()
+        }
+    }
+
     /// Release only the camera – the session (and with it the gestures) stays open
     private func stopCamera(status: FrameSourceStatus) {
+        inputsAfterStream = false
         resolvePhoto(nil)
         streamTokens.clear()
         camera?.stop()
@@ -694,6 +810,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         detachInputs(from: deviceSession)
         inputsRetries = 0
         inputsBlocked = false
+        resumeTask?.cancel()
+        resumeTask = nil
         stopCamera(status: status)
         sessionTokens.clear()
         deviceSession?.stop()
@@ -715,6 +833,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 return
             }
             if self.camera == nil, self.startTask == nil { self.connectionStatus = self.restingStatus }
+            if self.keepCameraForGestures, self.gesturesEnabled { self.prepareCapture() }
         }
     }
 
@@ -736,16 +855,21 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func handle(sessionState state: DeviceSessionState, of session: DeviceSession) {
         guard deviceSession === session else { return } // old session
+        if state != .paused, state != .started { logGesture("Session state: \(state)") }
         switch state {
         case .paused:
+            guard !sessionPaused else { return }
             sessionPaused = true
             connectionStatus = .error(Self.pausedMessage)
             // Beta capabilities don't survive a pause (Meta known issue) – drop them now, re-add on resume
-            logGesture("Session paused")
+            logGesture("Session paused (\(contextLabel))")
             detachInputs(from: session)
+            handleDevicePause(of: session)
         case .started:
             guard sessionPaused else { return }
             sessionPaused = false
+            resumeTask?.cancel()
+            resumeTask = nil
             connectionStatus = isRunning ? .connected : .standby
             logGesture("Session resumed")
             if gesturesEnabled {
@@ -759,6 +883,46 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             sessionEnded()
         case .idle, .starting, .stopping:
             break
+        }
+    }
+
+    /// The glasses paused the session. Without a display that is the single touchpad tap (Meta:
+    /// "Pauses or resumes the device session", never delivered as an input event). The app has no use
+    /// for a paused session, so it resumes it itself (`DeviceSession.resume()`, SDK 1.1) and – with
+    /// tap-to-talk – takes the tap as "listen". The state does not say why it paused, so pauses right
+    /// after putting the glasses on, or with the glasses off, are not taken as a tap.
+    private func handleDevicePause(of session: DeviceSession) {
+        guard gesturesEnabled else { return }
+        let now = Date()
+        let worn = !(lastDonState?.hasSuffix("doffed") ?? false)
+        let settled = now.timeIntervalSince(sessionStartedAt) > 3 && now.timeIntervalSince(lastDonChangeAt) > 3
+        if tapToTalk, worn, settled, now.timeIntervalSince(lastTapTalkAt) > 1.5 {
+            lastTapTalkAt = now
+            lastGestureAt = now
+            logGesture("Tap (pause) → listen")
+            onGesture?(.listen)
+        } else if tapToTalk {
+            logGesture("Pause not taken as tap (worn \(worn), settled \(settled))")
+        }
+        // Not more than 6 resumes a minute – if the glasses pause for a reason of their own, don't fight them
+        recentResumes.removeAll { now.timeIntervalSince($0) > 60 }
+        guard worn, recentResumes.count < 6 else {
+            logGesture("No auto-resume (worn \(worn), \(recentResumes.count) resumes in the last minute)")
+            return
+        }
+        recentResumes.append(now)
+        resumeTask?.cancel()
+        resumeTask = Task { [weak self] in
+            // The device must have confirmed the pause before resume() counts
+            try? await Task.sleep(nanoseconds: 400_000_000)
+            for attempt in 1...3 {
+                guard !Task.isCancelled, let self, self.deviceSession === session, session.state == .paused else { return }
+                self.logGesture("Resume requested (\(attempt)/3)")
+                session.resume()
+                try? await Task.sleep(nanoseconds: 1_500_000_000)
+            }
+            guard !Task.isCancelled, let self, self.deviceSession === session, session.state == .paused else { return }
+            self.logGesture("Still paused after 3 resume requests – tap the touchpad once")
         }
     }
 
@@ -835,9 +999,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             logGesture("Attach: glasses returned no inputs")
             return
         }
-        logGesture("Inputs attached")
+        let sources = inputsConfig.sources.map { "\($0)" }.sorted().joined(separator: ",")
+        logGesture("Inputs attached [\(sources)] state \(attached.state) · session \(session.state) · \(contextLabel)")
         inputs = attached
         inputsLeftInactive = false
+        inputsActiveSince = nil
+        eventsAtAttach = gestureEventCount
         // Subscribe right away – these publishers don't replay anything either
         attached.statePublisher.listen { [weak self] state in
             Task { @MainActor [weak self] in self?.handle(inputsState: state, of: attached) }
@@ -852,6 +1019,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
             // Stream ended (e.g. after an error) – the capability stays attached, so reattach
             guard !Task.isCancelled, let self, self.inputs === attached, let session = self.deviceSession else { return }
+            self.logGesture("Inputs event stream ended (state \(attached.state))")
             self.retryInputs(on: session)
         }
     }
@@ -861,9 +1029,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         guard !inputsBlocked, inputsAttachTask == nil else { return }
         guard inputsRetries < maxInputsRetries else {
             gestureHint = "Glasses gestures are not responding – switch the glasses off and on"
+            logGesture("Inputs: gave up after \(maxInputsRetries) reattach tries")
             return
         }
         inputsRetries += 1
+        logGesture("Inputs reattach \(inputsRetries)/\(maxInputsRetries)")
         scheduleInputsAttach(to: session, waitForDevice: false)
     }
 
@@ -871,7 +1041,13 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         inputsDrain?.cancel()
         inputsDrain = nil
         inputsTokens.clear()
-        if inputs != nil { try? session?.removeInputs() }
+        if inputs != nil {
+            if let since = inputsActiveSince {
+                logGesture("Inputs removed: was active \(Int(Date().timeIntervalSince(since))) s, \(gestureEventCount - eventsAtAttach) events")
+            }
+            do { try session?.removeInputs() } catch { logGesture("removeInputs failed: \(error)") }
+        }
+        inputsActiveSince = nil
         inputs = nil
         inputsLeftInactive = false
         gesturesActive = false
@@ -882,6 +1058,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         logGesture("Inputs state: \(state)")
         switch state {
         case .active:
+            inputsActiveSince = Date()
+            logGesture("Inputs ACTIVE – double-tap or press capture now (\(contextLabel))")
             inputsLeftInactive = true
             inputsRetries = 0
             gesturesActive = true
@@ -901,7 +1079,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func handle(inputsError error: InputsError, of capability: Inputs) {
         guard inputs === capability else { return }
-        logGesture("Inputs error: \(error.description)")
+        logGesture("Inputs error: \(error) – \(error.description)")
         switch error {
         case .permissionDenied:
             inputsBlocked = true
@@ -921,10 +1099,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// glasses split double press and swipe has not yet been measured on hardware.
     private func handle(inputEvent event: InputEvent) {
         lastGestureAt = Date()
-        logGesture("Event: \(event)")
+        gestureEventCount += 1
+        logGesture("Event #\(gestureEventCount): \(event) · source \(event.source)")
         switch event {
         case .select:
             // Double tap on the touchpad (single tap and hold stay with the system)
+            lastTapTalkAt = Date() // a pause that follows the same tap must not start listening twice
             onGesture?(.listen)
         case .capture(let pressType, _, _):
             // Short press = talk to Claude (Claude asks for a photo itself when needed).
@@ -984,6 +1164,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             if don != lastDonState {
                 let wasSet = lastDonState != nil
                 lastDonState = don
+                lastDonChangeAt = Date()
                 logGesture("Wear state: \(don)")
                 if wasSet, don.hasSuffix("donned"), !don.hasSuffix("undonned"), gesturesEnabled {
                     reattachGestures(reason: "glasses put on")
