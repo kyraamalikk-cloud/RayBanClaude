@@ -61,7 +61,7 @@ struct ClaudeConfig: Codable, Equatable {
     var glassesKeepCamera: Bool = false
     /// Beta: speech recognition on the glasses themselves (MWDATSpeech). After a tap the glasses send the
     /// text – the iPhone mic stays closed (no orange dot). Falls back to the iPhone mic if it fails.
-    var glassesSpeech: Bool = false
+    var glassesSpeech: Bool = true
     /// Double tap and capture button (MWDATInputs). Off = tap-only: the inputs are never attached,
     /// so nothing has to be re-attached after every tap.
     var glassesButtons: Bool = true
@@ -69,6 +69,11 @@ struct ClaudeConfig: Codable, Equatable {
     /// resumed when the sentence is in – pause beep = "talk", resume beep = "got it". If the glasses do not
     /// recognize speech while paused, the app notices at the first tap and resumes at once as before.
     var glassesPausedListen: Bool = false
+    /// A tap while Claude speaks only stops the answer (the next tap listens)
+    var tapStopsAnswer: Bool = true
+    /// While Claude thinks, the app plays silence so that iOS does not put it to sleep (locked iPhone,
+    /// no mic open) before the answer arrives
+    var thinkingKeepAlive: Bool = true
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -97,6 +102,7 @@ struct ClaudeConfig: Codable, Equatable {
         case speechPauseThreshold, elevenLabsVoiceId, speechLanguage, autoListen, wakeWordEnabled
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
         case glassesGestures, glassesTapToTalk, glassesKeepCamera, glassesSpeech, glassesButtons, glassesPausedListen
+        case tapStopsAnswer, thinkingKeepAlive
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
@@ -193,5 +199,7 @@ extension ClaudeConfig {
         glassesSpeech = try c.decodeIfPresent(Bool.self, forKey: .glassesSpeech) ?? defaults.glassesSpeech
         glassesButtons = try c.decodeIfPresent(Bool.self, forKey: .glassesButtons) ?? defaults.glassesButtons
         glassesPausedListen = try c.decodeIfPresent(Bool.self, forKey: .glassesPausedListen) ?? defaults.glassesPausedListen
+        tapStopsAnswer = try c.decodeIfPresent(Bool.self, forKey: .tapStopsAnswer) ?? defaults.tapStopsAnswer
+        thinkingKeepAlive = try c.decodeIfPresent(Bool.self, forKey: .thinkingKeepAlive) ?? defaults.thinkingKeepAlive
     }
 }
