@@ -220,6 +220,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var inputsRetries = 0
     /// Gestures not available for this app/glasses – stop trying
     private var inputsBlocked = false
+    /// removeInputs() failed (e.g. the session had already paused) – the SDK still holds the old
+    /// capability, and addInputs() is refused with "already active" until it is removed.
+    private var inputsRemovalPending = false
 
     /// For photos only: according to Meta, `hvc1` also delivers with the iPhone locked (background) – `raw` only in the foreground.
     /// Medium resolution spares Bluetooth and battery; the photos themselves still arrive at 1440×1080.
@@ -985,13 +988,31 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func attachInputs(to session: DeviceSession) {
         guard inputs == nil else { return }
-        let attached: Inputs?
+        if inputsRemovalPending {
+            // Leftover capability from before the pause – release it now that the session runs again
+            do {
+                try session.removeInputs()
+                logGesture("Leftover inputs removed")
+            } catch {
+                logGesture("Leftover removeInputs failed: \(error)")
+            }
+            inputsRemovalPending = false
+        }
+        var attached: Inputs?
         do {
             attached = try session.addInputs(configuration: inputsConfig)
         } catch {
-            logGesture("Attach failed: \(error.localizedDescription)")
-            retryInputs(on: session)
-            return
+            logGesture("Attach failed: \(error) – \(error.localizedDescription)")
+            // Most likely "a capability of this kind is already active": remove it and add once more
+            do {
+                try session.removeInputs()
+                logGesture("Removed existing inputs, attaching again")
+                attached = try session.addInputs(configuration: inputsConfig)
+            } catch {
+                logGesture("Attach after remove failed: \(error)")
+                retryInputs(on: session)
+                return
+            }
         }
         guard let attached else {
             // Session is running, but the glasses offer no gestures – a fact, not an error
@@ -1045,7 +1066,13 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             if let since = inputsActiveSince {
                 logGesture("Inputs removed: was active \(Int(Date().timeIntervalSince(since))) s, \(gestureEventCount - eventsAtAttach) events")
             }
-            do { try session?.removeInputs() } catch { logGesture("removeInputs failed: \(error)") }
+            do {
+                try session?.removeInputs()
+                inputsRemovalPending = false
+            } catch {
+                inputsRemovalPending = true
+                logGesture("removeInputs failed: \(error) – will remove again before the next attach")
+            }
         }
         inputsActiveSince = nil
         inputs = nil
