@@ -428,7 +428,8 @@ final class SpeechManager: NSObject, ObservableObject {
     /// voiced buffer, not from the last text (the text lags behind the voice), and while a voice is
     /// still heard the sentence is not cut off.
     private func resetSilenceTimer() {
-        let threshold = Self.looksFinished(transcribedText) ? min(finishedPauseThreshold, pauseThreshold) : pauseThreshold
+        // Always the slider value: a "finished-looking" sentence (Apple adds a full stop early) cut people off while thinking
+        let threshold = pauseThreshold
         let activity = sink.voiceActivity()
         // Only trust the loudness once it has reacted to this voice; otherwise count from the text as before
         let wait = activity.heardVoice ? max(0.25, threshold - activity.sinceVoice) : threshold
