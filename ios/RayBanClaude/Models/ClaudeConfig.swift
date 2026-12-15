@@ -30,7 +30,7 @@ struct ClaudeConfig: Codable, Equatable {
     var connectionMode: ConnectionMode = .channel
     var videoFrameInterval: TimeInterval = 1.0
     var videoJPEGQuality: Double = 0.85
-    var speechPauseThreshold: TimeInterval = 0.75
+    var speechPauseThreshold: TimeInterval = 1.75
     var elevenLabsVoiceId: String = "XB0fDUnXU5powFXDhCwa" // Charlotte (multilingual)
     /// Language for speech recognition and voice, e.g. "de-DE"
     var speechLanguage: String = ClaudeConfig.defaultLanguage
