@@ -165,6 +165,7 @@ final class SessionViewModel: ObservableObject {
         rayBanManager.keepCameraForGestures = config.glassesKeepCamera
         rayBanManager.buttonInputsEnabled = config.glassesButtons
         rayBanManager.glassesSpeechEnabled = config.glassesSpeech
+        rayBanManager.pausedListenTest = config.glassesPausedListen
         rayBanManager.gesturesEnabled = config.glassesGestures
     }
 
@@ -734,8 +735,9 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func handleUserSpeech(_ text: String) async {
-        // "Got it" tone: the question is in, Claude is working on it (like Meta AI)
-        AudioServicesPlaySystemSound(1114)
+        // "Got it" tone: the question is in, Claude is working on it (like Meta AI). Not when the glasses'
+        // own resume beep already said so (test "Meta beeps only") – one signal is enough.
+        if !rayBanManager.takeResumeBeepAsGotIt() { AudioServicesPlaySystemSound(1114) }
         // Open approval or follow-up question? Then "yes"/"no" is the answer to it.
         if let request = pendingPermission, let allow = Self.interpretYesNo(text) {
             await answerPermission(request, allow: allow)
