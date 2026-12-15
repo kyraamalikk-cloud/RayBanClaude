@@ -2,60 +2,59 @@ import Foundation
 
 /// Decides whether a question needs a camera image – as with Meta AI, a photo is only taken then.
 ///
-/// “What is this?”, “Read this out”, “What does the sign say?”, “Take a photo” → photo.
-/// “Set a timer”, “What will the weather be like?” → no photo. If Claude asks for an image anyway,
-/// it triggers one itself (tool request_photo/take_photo). When in doubt, no photo.
+/// Strict on purpose (owner, 15 Dec): general knowledge, health, news, maths or advice questions
+/// never take a photo. A photo is taken only when he clearly means the thing in front of him:
+/// "take a photo", "look at this", "what is this?", "does this colour suit me", "which brand is this".
+/// If Claude really needs an image it asks for one itself (tool request_photo). When in doubt, no photo.
 enum VisionIntent {
-    /// Whole words that imply an image (“sieh mal”, “lies vor”, “look”) – not “sieht” as in “Wie sieht das Wetter aus?” (“What's the weather like?”)
-    private static let visualWords: Set<String> = [
-        "sieh", "siehst", "seht", "lies", "liest", "bild", "bilder", "qr", "look", "see", "read",
-        "mira", "mirá", "mire", "mirame", "miren", "lee", "leé", "lea", "imagen", "imágenes",
+    /// Phrases that always mean "use the camera", anywhere in the sentence.
+    private static let explicitPhrases = [
+        "take a photo", "take a picture", "take a pic", "click a photo", "click a picture", "click a pic",
+        "snap a photo", "snap a picture", "take photo", "take picture", "use the camera", "use camera",
+        "look at this", "look at that", "look at these", "look at it", "have a look", "see this",
+        "see these", "can you see", "do you see", "what do you see", "what can you see",
+        "read this", "read it out", "read out", "read these", "what does this say",
+        "what does that say", "what does it say", "what is written", "what's written", "scan this", "scan the",
+        "in front of me", "in my hand", "i'm holding", "i am holding", "i'm looking at", "i am looking at",
+        "what am i looking at", "what i'm looking at", "what i am looking at", "what i see",
+        "this one or that one", "left or right", "left one or", "right one or",
+        "look good on me", "looks good on me", "look on me", "suit me", "suits me", "match with this",
+        "goes with this", "go with this",
+        // Hinglish
+        "photo lo", "photo le", "pic lo", "pic le", "isko dekh", "ise dekh", "yeh dekh", "ye dekh", "dekho isko",
+        "dekh ke batao", "dekhkar batao", "kya likha hai", "isme kya likha", "padh ke", "padhke",
+        "kaisa lag raha", "kaisi lag rahi", "kaise lag rahe", "mere upar", "mujh pe", "mujhpe",
     ]
 
-    /// Word prefixes that almost always imply an image (“schau” also matches “schaust”, “describ” matches “describe”)
-    private static let visualStems = [
-        "schau", "guck", "anschau", "anguck", "betracht", "lese", "vorles", "entziffer", "erkenn",
-        "identifizier", "beschreib", "foto", "fotografier", "kamera", "knips",
-        "schild", "etikett", "typenschild", "aufkleber", "zettel", "speisekarte", "menükarte", "verpackung",
-        "display", "bildschirm", "barcode", "strichcode", "photo", "picture",
-        "describe", "identif", "recogni", "camera", "snap", "label", "menu", "packag", "screen",
-        "cámara", "camara", "etiquet", "letrero", "cartel", "menú", "pantalla", "envase", "código", "codigo",
-        "identific", "reconoc", "descrip", "descríb",
+    /// Short questions that only make sense with an image – they count only at the END of the
+    /// sentence (at most 1 word after), so "what is this disease called" takes no photo.
+    private static let endQuestions = [
+        "what is this", "what's this", "what is that", "what's that", "who is this", "who's this",
+        "what are these", "what are those", "how much is this", "how much does this cost", "is this real",
+        "is this fake", "is this original", "can i eat this", "is this good", "is this a good brand",
+        "which brand is this", "what brand is this", "which model is this", "what model is this",
+        "what colour is this", "what color is this", "which one", "which one is better", "which is better",
+        "does this look good", "does this suit me", "how does this look", "how do i look",
+        "yeh kya hai", "ye kya hai", "yeh kaun hai", "ye kaun hai", "kaunsa wala", "kaun sa wala",
+        "kaunsa better hai", "yeh kaisa hai", "ye kaisa hai", "yeh achha hai", "ye achha hai",
     ]
 
-    /// Deictic phrases (“das hier”, “vor mir”, “this one”) – together with a question word, a request for an image
-    private static let deicticPhrases = [
-        "das hier", "dies hier", "der hier", "die hier", "das da", "dieses ding", "dieses teil",
-        "vor mir", "in meiner hand", "hier vorne", "was ich sehe", "was ich gerade sehe",
-        "this one", "this thing", "in front of me", "in my hand", "what i see", "what i'm looking at",
-        "esto de acá", "esto de aca", "esto de aquí", "esto de aqui", "lo que veo", "delante de mí", "delante de mi",
-        "frente a mí", "frente a mi", "en mi mano", "esto que tengo",
-    ]
-
-    /// Short questions that make no sense without an image
-    private static let shortVisualQuestions = [
-        "was ist das", "wer ist das", "was ist dies", "was sind das", "wie heißt das", "was kostet das",
-        "wie viel kostet das", "welche farbe", "welches modell", "was für ein", "was für eine",
-        "wie alt ist das", "ist das echt", "kann man das essen", "what is this", "what's this",
-        "who is this", "what are these", "what does this say", "how much is this", "how much does this cost",
-        "what color", "which model", "what kind of", "is this real", "can i eat this",
-        "qué es esto", "que es esto", "qué es eso", "que es eso", "qué son estos", "que son estos", "quién es este",
-        "quien es este", "cuánto cuesta esto", "cuanto cuesta esto", "de qué color", "de que color", "qué modelo",
-        "que modelo", "es real esto", "esto es real", "se puede comer esto", "qué tipo de", "que tipo de",
-    ]
-
-    static func needsImage(_ text: String) -> Bool {
-        let lowered = text.lowercased()
-        let words = lowered.components(separatedBy: CharacterSet.letters.inverted).filter { !$0.isEmpty }
-        if words.contains(where: { word in visualWords.contains(word) || visualStems.contains { word.hasPrefix($0) } }) {
+    /// - Parameter partial: true for words still being spoken (camera warm-up). Then only the
+    ///   explicit phrases count, so a half-said general question never starts the camera.
+    static func needsImage(_ text: String, partial: Bool = false) -> Bool {
+        let lowered = " " + text.lowercased()
+            .replacingOccurrences(of: "’", with: "'")
+            .components(separatedBy: CharacterSet.alphanumerics.union(CharacterSet(charactersIn: "'")).inverted)
+            .filter { !$0.isEmpty }
+            .joined(separator: " ") + " "
+        if explicitPhrases.contains(where: { lowered.contains(" " + $0 + " ") }) {
             return true
         }
-        if deicticPhrases.contains(where: { lowered.contains($0) }) { return true }
-        return shortVisualQuestions.contains { phrase in
-            guard let range = lowered.range(of: phrase) else { return false }
-            // “Was ist das?” at the end of a sentence – not “Was ist das Wetter morgen?”
-            let rest = lowered[range.upperBound...].trimmingCharacters(in: .whitespacesAndNewlines.union(.punctuationCharacters))
-            return rest.isEmpty || rest.split(separator: " ").count <= 2 || phrase.hasPrefix("welch") || phrase.hasPrefix("was für") || phrase.hasPrefix("which") || phrase.hasPrefix("what color") || phrase.hasPrefix("what kind") || phrase.hasPrefix("de qué") || phrase.hasPrefix("de que") || phrase.hasPrefix("qué modelo") || phrase.hasPrefix("que modelo") || phrase.hasPrefix("qué tipo") || phrase.hasPrefix("que tipo")
+        if partial { return false }
+        return endQuestions.contains { phrase in
+            guard let range = lowered.range(of: " " + phrase + " ", options: .backwards) else { return false }
+            let rest = lowered[range.upperBound...].split(separator: " ")
+            return rest.count <= 1
         }
     }
 }
