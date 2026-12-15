@@ -30,6 +30,9 @@ targets:
       # Experimental (developer mode/beta channel only): touchpad and button gestures of the glasses
       - package: meta-wearables-dat-ios
         product: MWDATInputs
+      # Experimental (developer mode/beta channel only): speech recognition on the glasses themselves
+      - package: meta-wearables-dat-ios
+        product: MWDATSpeech
     settings:
       base:
         INFOPLIST_FILE: RayBanClaude/Info.plist
