@@ -218,7 +218,7 @@ final class SessionViewModel: ObservableObject {
         rayBanManager.onGlassesSpeechPartial = { [weak self] text in
             guard let self, self.state == .listening else { return }
             self.currentTranscription = text
-            if VisionIntent.needsImage(text) { self.rayBanManager.prepareCapture() }
+            if VisionIntent.needsImage(text, partial: true) { self.rayBanManager.prepareCapture() }
         }
         rayBanManager.onGlassesSpeechFinal = { [weak self] text in
             Task { await self?.handleUserSpeech(text) }
@@ -248,7 +248,7 @@ final class SessionViewModel: ObservableObject {
                 guard let self else { return }
                 self.currentTranscription = text
                 // Wake the camera while the question is still being spoken ("What does it say on the …") – saves waiting time
-                if self.speechManager.listenMode == .command, VisionIntent.needsImage(text) {
+                if self.speechManager.listenMode == .command, VisionIntent.needsImage(text, partial: true) {
                     self.activeSource.prepareCapture()
                 }
             }
