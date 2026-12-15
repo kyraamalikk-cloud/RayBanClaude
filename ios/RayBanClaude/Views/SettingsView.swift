@@ -331,6 +331,8 @@ struct SettingsView: View {
                 }
                 LabeledContent("Events received", value: "\(rayBanManager.gestureEventCount)")
                 Toggle("Single tap = talk", isOn: $viewModel.config.glassesTapToTalk)
+                Toggle("Glasses speech recognition (beta)", isOn: $viewModel.config.glassesSpeech)
+                Toggle("Use buttons (double-tap/capture)", isOn: $viewModel.config.glassesButtons)
                 Toggle("Test: keep glasses camera on", isOn: $viewModel.config.glassesKeepCamera)
                 Button("Reconnect gestures") { rayBanManager.reattachGestures(reason: "button") }
                 Button("Copy diagnostics (gesture log + SDK log)") {
