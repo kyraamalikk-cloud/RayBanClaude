@@ -1,4 +1,5 @@
 import SwiftUI
+import UIKit
 
 struct SettingsView: View {
     @ObservedObject var viewModel: SessionViewModel
@@ -328,7 +329,18 @@ struct SettingsView: View {
                 if let hint = rayBanManager.gestureHint {
                     Label(hint, systemImage: "hand.tap").font(.footnote).foregroundStyle(.orange)
                 }
+                LabeledContent("Events received", value: "\(rayBanManager.gestureEventCount)")
+                Toggle("Single tap = talk", isOn: $viewModel.config.glassesTapToTalk)
+                Toggle("Test: keep glasses camera on", isOn: $viewModel.config.glassesKeepCamera)
                 Button("Reconnect gestures") { rayBanManager.reattachGestures(reason: "button") }
+                Button("Copy diagnostics (gesture log + SDK log)") {
+                    let gestures = rayBanManager.gestureLog.reversed().joined(separator: "\n")
+                    Task {
+                        let sdk = await RayBanManager.sdkLogTail(maxLines: 80).joined(separator: "\n")
+                        UIPasteboard.general.string = "== Gesture log (oldest first) ==\n\(gestures)\n\n== SDK log ==\n\(sdk)"
+                        rayBanManager.logGesture("Diagnostics copied to clipboard")
+                    }
+                }
                 DisclosureGroup("Gesture log (\(rayBanManager.gestureLog.count))") {
                     if rayBanManager.gestureLog.isEmpty {
                         Text("Nothing yet. Double-tap the touchpad or press the capture button.")
@@ -340,7 +352,7 @@ struct SettingsView: View {
                 }
             }
         } footer: {
-            Text("Double-tap the touchpad or short-press the capture button to talk. Double-press the capture button and Claude describes what you see. The log shows what the glasses send.")
+            Text("Tap the touchpad once (or double-tap, or short-press the capture button) to talk. Double-press the capture button and Claude describes what you see. The log shows what the glasses send. No glasses gesture? Open raybanclaude://listen from the iPhone Action Button or a Shortcut.")
         }
     }
 
