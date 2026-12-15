@@ -86,6 +86,10 @@ final class SessionViewModel: ObservableObject {
     private let lastPhotoValidity: TimeInterval = 120
     /// Route of the question currently being processed
     private var processingRoute: Route = .none
+    /// A question is waiting for the link to the PC (reconnect after the iPhone slept)
+    private var connectingForQuestion = false
+    /// What is spoken right now is only a short note ("Checking that now.", an error) – no follow-up after it
+    private var speakingNote = false
 
     /// Without a delivery confirmation, a message counts as lost after this time
     private let ackTimeout: UInt64 = 10_000_000_000
@@ -165,6 +169,9 @@ final class SessionViewModel: ObservableObject {
         rayBanManager.keepCameraForGestures = config.glassesKeepCamera
         rayBanManager.buttonInputsEnabled = config.glassesButtons
         rayBanManager.glassesSpeechEnabled = config.glassesSpeech
+        // The glasses need about a second of silence before they call a text final; the rest of the
+        // pause slider is waited on top (he pauses to think – no early cut-off)
+        rayBanManager.speechPauseTolerance = max(0.7, config.speechPauseThreshold - 1.0)
         rayBanManager.pausedListenTest = config.glassesPausedListen
         rayBanManager.gesturesEnabled = config.glassesGestures
     }
@@ -216,11 +223,12 @@ final class SessionViewModel: ObservableObject {
         rayBanManager.onGlassesSpeechFinal = { [weak self] text in
             Task { await self?.handleUserSpeech(text) }
         }
-        rayBanManager.onGlassesSpeechEnded = { [weak self] reason in
+        rayBanManager.onGlassesSpeechEnded = { [weak self] reason, recognizerRan in
             guard let self, self.state == .listening else { return }
             self.currentTranscription = ""
-            if self.glassesListenIsFollowUp {
-                // Nothing said after the answer – normal, back to rest
+            if self.glassesListenIsFollowUp || recognizerRan {
+                // Nothing said (after the answer, or after a tap by mistake) – back to rest. The glasses
+                // did listen, so the iPhone mic would not hear more: it stays closed.
                 self.goIdle()
                 return
             }
@@ -279,10 +287,13 @@ final class SessionViewModel: ObservableObject {
             }
             fallthrough
         case .disconnected, .connecting:
-            if processingRoute == .pc { finishProcessing() }
+            // A PC that sends unconfirmed replies again: keep waiting, the answer comes after the reconnect
+            if processingRoute == .pc, !(bridge.serverRedeliversReplies && bridge.canReconnect) { finishProcessing() }
             pendingPermission = nil
             if route == .direct {
                 activateDirect()
+            } else if (connectingForQuestion || state == .listening), bridge.canReconnect {
+                // A question is being asked right now: the link comes back while he speaks – keep listening
             } else if state != .disconnected {
                 speechManager.releaseMicrophone()
                 state = .disconnected
@@ -296,6 +307,8 @@ final class SessionViewModel: ObservableObject {
             try? AudioSessionManager.shared.configureForVoiceChat()
             self.syncMemory() // Claude on the PC gets the memory list with the first message
             if !self.activeSource.isRunning { self.startActiveFrameSource() }
+            // Reconnected in the middle of a question → do not end the listening
+            if self.connectingForQuestion || self.state == .listening { return }
             self.goIdle()
         }
         bridge.onMemory = { [weak self] op, items in self?.applyMemoryFromPC(op: op, items: items) }
@@ -338,6 +351,12 @@ final class SessionViewModel: ObservableObject {
         }
         speechManager.onSpeechFinished = { [weak self] in
             guard let self, self.state == .speaking else { return }
+            if self.speakingNote {
+                // Only a short note ("Checking that now.", an error) – no follow-up question after it
+                self.speakingNote = false
+                self.goIdle()
+                return
+            }
             // canTalk instead of isConnected – otherwise there was never a follow-up without a PC (direct)
             if self.config.autoListen && self.canTalk {
                 // Wait briefly for a follow-up, then back to rest. Always with a timeout: without the
@@ -423,7 +442,7 @@ final class SessionViewModel: ObservableObject {
     private func logBattery(onlyIfDue: Bool = false) {
         if onlyIfDue, Date().timeIntervalSince(lastBatteryLogAt) < batteryLogInterval { return }
         lastBatteryLogAt = Date()
-        let glasses = rayBanManager.batteryLevel.map { "\($0)" } ?? "?"
+        let glasses = rayBanManager.currentBatteryLevel().map { "\($0)" } ?? "?"
         let level = UIDevice.current.batteryLevel
         let phone = level < 0 ? "?" : "\(Int((level * 100).rounded()))"
         let charging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
@@ -461,7 +480,12 @@ final class SessionViewModel: ObservableObject {
             if speechManager.holdingIdle { rayBanManager.logGesture("Mic closed") }
             speechManager.releaseMicrophone() // without the wake word nobody needs the microphone
         }
-        state = isProcessing ? .thinking : restingState
+        if isProcessing {
+            state = .thinking
+        } else {
+            // Paired with a PC, but no link and no direct route: show it (a tap reconnects)
+            state = route == .none && config.connectionMode == .channel ? .disconnected : restingState
+        }
     }
 
     // MARK: - Foreground / Background
@@ -697,15 +721,30 @@ final class SessionViewModel: ObservableObject {
             rayBanManager.logGesture("Ignored \(gesture): camera source is not Ray-Ban")
             return
         }
-        guard canTalk else {
+        // No link to the PC is no reason to ignore the tap: iOS puts the app to sleep in the background and
+        // the link dies. Reconnect while he speaks; the question waits for the link (handleUserSpeech).
+        guard canTalk || bridge.canReconnect else {
             rayBanManager.logGesture("Ignored \(gesture): not connected")
             notice = "Not connected – pair with the PC or set up \"No PC\""
             return
+        }
+        if config.connectionMode == .channel, bridge.canReconnect {
+            if !isConnected { rayBanManager.logGesture("PC link is down – reconnecting while you speak") }
+            Task { _ = await bridge.ensureConnected() }
         }
         rayBanManager.logGesture("Action: \(gesture)")
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         switch gesture {
         case .listen:
+            if config.tapStopsAnswer, speechManager.isSpeaking {
+                // Tap while Claude speaks = stop (like Meta AI). The next tap listens.
+                rayBanManager.logGesture("Tap while speaking – answer stopped")
+                speechManager.stopSpeaking()
+                rayBanManager.cancelGlassesListen()
+                speakingNote = false
+                goIdle()
+                return
+            }
             // No app tone here: the glasses already beep on the tap (their own pause sound) – one
             // signal for "talk now". The app plays its tone when it has the question (handleUserSpeech).
             logBattery(onlyIfDue: true)
@@ -749,15 +788,28 @@ final class SessionViewModel: ObservableObject {
             goIdle()
             return
         }
-        guard !isProcessing else {
+        guard !isProcessing, !connectingForQuestion else {
             notice = "Claude is still answering – wait a moment"
             goIdle()
             return
         }
         // This used to be "guard isConnected" – that completely blocked the no-PC (direct) route
-        let currentRoute = route
+        var currentRoute = route
+        if config.connectionMode == .channel, currentRoute != .direct, bridge.canReconnect {
+            // Is the link to the PC really alive? After a sleep in the background it looks connected but is
+            // dead, or it is down – then reconnect now and wait a few seconds instead of losing the question.
+            connectingForQuestion = true
+            currentTranscription = text
+            if !speechManager.isSpeaking { state = .thinking }
+            let linked = await bridge.ensureConnected(timeout: 8)
+            connectingForQuestion = false
+            currentRoute = route
+            if !linked { rayBanManager.logGesture("PC not reachable after 8 s – question not sent") }
+        }
         guard currentRoute != .none else {
             errorMessage = "Not connected – pair with the PC or set up \"No PC\""
+            currentTranscription = ""
+            sayProblem("I can't reach the PC. Please try again in a moment.")
             return
         }
 
@@ -768,6 +820,12 @@ final class SessionViewModel: ObservableObject {
         isProcessing = true
         processingRoute = currentRoute
         errorMessage = nil
+        if config.thinkingKeepAlive, !config.wakeWordEnabled, !shouldHoldMicIdle {
+            // No mic open (glasses speech): without sound iOS puts the app to sleep before the answer is here
+            if !speechManager.startThinkingKeepAlive() {
+                rayBanManager.logGesture("Keep-awake sound refused by iOS – a slow answer may only be spoken after the next tap")
+            }
+        }
         goIdle() // while Claude is thinking, the app keeps responding to "Hey Claude"
         // Like Meta AI: photo only if the question needs one – otherwise the camera stays off
         let image = VisionIntent.needsImage(text) ? await photoForQuestion() : nil
@@ -779,8 +837,18 @@ final class SessionViewModel: ObservableObject {
                 armWatchdog(replyTimeout: false)
                 try await bridge.send(.init(id: id, text: text, source: activeFrameSource, mode: modeManager.activeMode, image: image))
             } catch {
-                errorMessage = error.localizedDescription
-                finishProcessing()
+                // The link died between the check and the send: once more over a fresh connection.
+                // (Only when the send itself failed – nothing reached the PC, so no double question.)
+                rayBanManager.logGesture("Send failed (\(error.localizedDescription)) – one retry")
+                do {
+                    guard await bridge.ensureConnected(timeout: 6) else { throw error }
+                    armWatchdog(replyTimeout: false)
+                    try await bridge.send(.init(id: id, text: text, source: activeFrameSource, mode: modeManager.activeMode, image: image))
+                } catch {
+                    errorMessage = error.localizedDescription
+                    finishProcessing()
+                    sayProblem("I could not send that to the PC. Please ask again.")
+                }
             }
         } else {
             await sendViaGateway(text: text, image: image)
@@ -915,8 +983,25 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func handleReply(_ reply: ClaudeBridge.Reply) {
+        if reply.interim {
+            // "Checking that now." – Claude is still working: say it, keep waiting for the real answer
+            guard isProcessing else { return } // came too late (the answer is already here)
+            transcript.append(TranscriptMessage(role: .system, text: "… \(reply.text)"))
+            armWatchdog(replyTimeout: true)
+            guard state != .listening, !speechManager.isSpeaking else { return }
+            speak(reply.text, audioPath: reply.audioPath, audioData: reply.audioData)
+            speakingNote = true
+            return
+        }
         transcript.append(TranscriptMessage(id: reply.id, role: .assistant, text: reply.text, attachments: reply.attachments))
         finishProcessing()
+        if reply.redelivered, state == .listening {
+            // An answer that could not be delivered earlier arrives while he is asking something new:
+            // do not talk over his question – it is in the transcript
+            notice = "An earlier answer arrived – see the transcript"
+            rayBanManager.logGesture("Late answer not spoken (listening right now)")
+            return
+        }
         if reply.audioPath == nil && reply.audioData == nil {
             transcript.append(TranscriptMessage(role: .system, text: "🔈 [build \(Self.buildNumber)] The PC sent no voice audio – using the iPhone voice"))
         }
@@ -931,8 +1016,9 @@ final class SessionViewModel: ObservableObject {
         speechManager.stopListening()
         rayBanManager.cancelGlassesListen()
         state = .speaking
+        speakingNote = false
         if let audioData {
-            speechManager.playAudioData(audioData)
+            speechManager.playAudioData(audioData, fallbackText: text)
         } else if let audioPath, let request = bridge.fileRequest(audioPath) {
             speechManager.playRemoteAudio(request: request, fallbackText: text)
         } else {
@@ -947,7 +1033,20 @@ final class SessionViewModel: ObservableObject {
         watchdog?.cancel()
         watchdog = nil
         isProcessing = false
+        speechManager.stopThinkingKeepAlive()
         if state == .thinking { state = restingState }
+    }
+
+    /// Say a problem aloud (short, local voice) – with the glasses on, a message on the screen is silence.
+    /// Never while he is speaking or an answer is playing.
+    private func sayProblem(_ text: String) {
+        guard activeFrameSource == .rayBan, config.glassesGestures,
+              state != .listening, !speechManager.isSpeaking else {
+            if state != .listening, !speechManager.isSpeaking { goIdle() }
+            return
+        }
+        speak(text, audioPath: nil)
+        speakingNote = true
     }
 
     /// The app used to get stuck on "Thinking" forever without a reply.
@@ -961,6 +1060,7 @@ final class SessionViewModel: ObservableObject {
                 ? "No reply from Claude – is Claude Code still running? Check the terminal for approvals."
                 : "Message did not arrive – is Claude Code running with the channel?"
             self.finishProcessing()
+            self.sayProblem(replyTimeout ? "Claude did not answer. Please ask again." : "The PC did not get that. Please ask again.")
         }
     }
 
