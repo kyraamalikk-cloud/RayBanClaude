@@ -705,7 +705,8 @@ final class SessionViewModel: ObservableObject {
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         switch gesture {
         case .listen:
-            AudioServicesPlaySystemSound(1113) // short "listening" tone
+            // No app tone here: the glasses already beep on the tap (their own pause sound) – one
+            // signal for "talk now". The app plays its tone when it has the question (handleUserSpeech).
             logBattery(onlyIfDue: true)
             if usesGlassesSpeech {
                 startGlassesListening(followUp: false)
@@ -733,6 +734,8 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func handleUserSpeech(_ text: String) async {
+        // "Got it" tone: the question is in, Claude is working on it (like Meta AI)
+        AudioServicesPlaySystemSound(1114)
         // Open approval or follow-up question? Then "yes"/"no" is the answer to it.
         if let request = pendingPermission, let allow = Self.interpretYesNo(text) {
             await answerPermission(request, allow: allow)
