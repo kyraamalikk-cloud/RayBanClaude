@@ -1182,6 +1182,19 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     /// Last seen wear state ("donned"/"doffed"), read reflectively so it also builds on SDKs without it
     private var lastDonState: String?
+    /// Glasses are on the face: connected, temples not closed, wear state donned
+    @Published private(set) var glassesWorn = false
+    /// Called when `glassesWorn` changes (mic is held open only while worn)
+    var onWornChanged: ((Bool) -> Void)?
+
+    private func updateWorn() {
+        let donned = lastDonState.map { $0.hasSuffix("donned") && !$0.hasSuffix("undonned") } ?? false
+        let worn = hasActiveDevice && hingesOpen != false && donned
+        guard worn != glassesWorn else { return }
+        glassesWorn = worn
+        logGesture(worn ? "Glasses worn" : "Glasses not worn")
+        onWornChanged?(worn)
+    }
 
     private func apply(_ state: DeviceState) {
         // Glasses put on again → inputs stop working until re-added (Meta known issue)
@@ -1210,6 +1223,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         }
         // The camera restarts at the next photo anyway – only the session for gestures comes back
         if returned { ensureGestureSession(resetRetries: true) }
+        updateWorn()
     }
 
     static func modelName(_ type: DeviceType) -> String {

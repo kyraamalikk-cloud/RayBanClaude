@@ -141,6 +141,8 @@ final class SpeechManager: NSObject, ObservableObject {
     private let audioEngine = AVAudioEngine()
     private let sink = RecognitionSink()
     private var tapInstalled = false
+    /// Mic held open while idle (glasses worn, no wake word): audio is dropped, nothing is recognized
+    private(set) var holdingIdle = false
     private var languageCode: String = ClaudeConfig.defaultLanguage
 
     private var elevenLabsClient: ElevenLabsTTSClient?
@@ -307,8 +309,19 @@ final class SpeechManager: NSObject, ObservableObject {
         }
     }
 
+    /// Keep the microphone open without any recognition, so a tap can start listening even with
+    /// the iPhone locked (iOS does not let a background app switch the mic on, only keep it on).
+    /// The audio goes to no recognition request: every buffer is dropped at once – nothing is
+    /// recorded, stored or sent.
+    func holdMicrophoneIdle() throws {
+        stopListening()
+        try ensureEngineRunning()
+        holdingIdle = true
+    }
+
     /// Release the microphone completely (no wake word, app disconnected) – the orange dot disappears too
     func releaseMicrophone() {
+        holdingIdle = false
         stopListening()
         if audioEngine.isRunning { audioEngine.stop() }
         if tapInstalled {
@@ -328,7 +341,13 @@ final class SpeechManager: NSObject, ObservableObject {
         switch mode {
         case .standby: enterStandby()
         case .command: handleRecognitionEnd()
-        case nil: break
+        case nil:
+            // Holding the mic idle: open it again on the new route (a moment later, when the route is ready)
+            guard holdingIdle else { break }
+            DispatchQueue.main.asyncAfter(deadline: .now() + 1) { [weak self] in
+                guard let self, self.holdingIdle, self.listenMode == nil else { return }
+                try? self.ensureEngineRunning()
+            }
         }
     }
 
