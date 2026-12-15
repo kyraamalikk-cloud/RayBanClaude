@@ -53,6 +53,12 @@ struct ClaudeConfig: Codable, Equatable {
     /// Glasses gestures: double tap = listen, capture button = "What do you see?" (keeps the session open).
     /// Off by default – experimental until tested on real glasses.
     var glassesGestures: Bool = false
+    /// A single touchpad tap pauses the glasses session (system gesture). With this on, the app
+    /// resumes the session at once and treats the tap as "listen" – works even if Meta delivers no input events.
+    var glassesTapToTalk: Bool = true
+    /// Test switch: keep the glasses camera stream running while gestures are on. Meta's own sample
+    /// only attaches inputs to a session with a running camera. Costs battery, capture LED stays on.
+    var glassesKeepCamera: Bool = false
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -80,7 +86,7 @@ struct ClaudeConfig: Codable, Equatable {
         case gatewayHost, remoteHost, gatewayPort, connectionMode, videoFrameInterval, videoJPEGQuality
         case speechPauseThreshold, elevenLabsVoiceId, speechLanguage, autoListen, wakeWordEnabled
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
-        case glassesGestures
+        case glassesGestures, glassesTapToTalk, glassesKeepCamera
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
@@ -172,5 +178,7 @@ extension ClaudeConfig {
         listenWhenLocked = try c.decodeIfPresent(Bool.self, forKey: .listenWhenLocked) ?? defaults.listenWhenLocked
         keepScreenOn = try c.decodeIfPresent(Bool.self, forKey: .keepScreenOn) ?? defaults.keepScreenOn
         glassesGestures = try c.decodeIfPresent(Bool.self, forKey: .glassesGestures) ?? defaults.glassesGestures
+        glassesTapToTalk = try c.decodeIfPresent(Bool.self, forKey: .glassesTapToTalk) ?? defaults.glassesTapToTalk
+        glassesKeepCamera = try c.decodeIfPresent(Bool.self, forKey: .glassesKeepCamera) ?? defaults.glassesKeepCamera
     }
 }
