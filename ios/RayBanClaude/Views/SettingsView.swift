@@ -328,9 +328,19 @@ struct SettingsView: View {
                 if let hint = rayBanManager.gestureHint {
                     Label(hint, systemImage: "hand.tap").font(.footnote).foregroundStyle(.orange)
                 }
+                Button("Reconnect gestures") { rayBanManager.reattachGestures(reason: "button") }
+                DisclosureGroup("Gesture log (\(rayBanManager.gestureLog.count))") {
+                    if rayBanManager.gestureLog.isEmpty {
+                        Text("Nothing yet. Double-tap the touchpad or press the capture button.")
+                            .font(.footnote).foregroundStyle(.secondary)
+                    }
+                    ForEach(Array(rayBanManager.gestureLog.enumerated()), id: \.offset) { _, line in
+                        Text(line).font(.caption.monospaced()).textSelection(.enabled)
+                    }
+                }
             }
         } footer: {
-            Text("Double-tap the touchpad to talk. Press the capture button and Claude describes what you see. Not yet tested on real glasses.")
+            Text("Double-tap the touchpad or short-press the capture button to talk. Double-press the capture button and Claude describes what you see. The log shows what the glasses send.")
         }
     }
 
