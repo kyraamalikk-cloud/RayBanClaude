@@ -59,6 +59,12 @@ struct ClaudeConfig: Codable, Equatable {
     /// Test switch: keep the glasses camera stream running while gestures are on. Meta's own sample
     /// only attaches inputs to a session with a running camera. Costs battery, capture LED stays on.
     var glassesKeepCamera: Bool = false
+    /// Beta: speech recognition on the glasses themselves (MWDATSpeech). After a tap the glasses send the
+    /// text – the iPhone mic stays closed (no orange dot). Falls back to the iPhone mic if it fails.
+    var glassesSpeech: Bool = false
+    /// Double tap and capture button (MWDATInputs). Off = tap-only: the inputs are never attached,
+    /// so nothing has to be re-attached after every tap.
+    var glassesButtons: Bool = true
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -86,7 +92,7 @@ struct ClaudeConfig: Codable, Equatable {
         case gatewayHost, remoteHost, gatewayPort, connectionMode, videoFrameInterval, videoJPEGQuality
         case speechPauseThreshold, elevenLabsVoiceId, speechLanguage, autoListen, wakeWordEnabled
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
-        case glassesGestures, glassesTapToTalk, glassesKeepCamera
+        case glassesGestures, glassesTapToTalk, glassesKeepCamera, glassesSpeech, glassesButtons
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
@@ -180,5 +186,7 @@ extension ClaudeConfig {
         glassesGestures = try c.decodeIfPresent(Bool.self, forKey: .glassesGestures) ?? defaults.glassesGestures
         glassesTapToTalk = try c.decodeIfPresent(Bool.self, forKey: .glassesTapToTalk) ?? defaults.glassesTapToTalk
         glassesKeepCamera = try c.decodeIfPresent(Bool.self, forKey: .glassesKeepCamera) ?? defaults.glassesKeepCamera
+        glassesSpeech = try c.decodeIfPresent(Bool.self, forKey: .glassesSpeech) ?? defaults.glassesSpeech
+        glassesButtons = try c.decodeIfPresent(Bool.self, forKey: .glassesButtons) ?? defaults.glassesButtons
     }
 }
