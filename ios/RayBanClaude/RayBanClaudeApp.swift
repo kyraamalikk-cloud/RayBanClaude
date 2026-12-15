@@ -20,14 +20,12 @@ struct RayBanClaudeApp: App {
             print("[App] Could not configure Meta SDK: \(error)")
         }
         _viewModel = StateObject(wrappedValue: SessionViewModel())
-        HUDAppearance.apply()
     }
 
     var body: some Scene {
         WindowGroup {
             ContentView(viewModel: viewModel)
-                .preferredColorScheme(.dark)
-                .tint(.hudCyan)
+                .tint(.appAccent)
                 // Pairing QR code (raybanclaude://pair?…) and callbacks from the Meta AI app
                 .onOpenURL { url in viewModel.handleIncomingURL(url) }
         }
