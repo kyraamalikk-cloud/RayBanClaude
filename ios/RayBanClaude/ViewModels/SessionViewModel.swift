@@ -41,6 +41,12 @@ final class SessionViewModel: ObservableObject {
             config.save()
             if config.wakeWordEnabled != oldValue.wakeWordEnabled, state == .idle || state == .standby { goIdle() }
             if config.memoryEnabled != oldValue.memoryEnabled { syncMemory() }
+            if config.glassesSpeech != oldValue.glassesSpeech {
+                // Switched on by the user (app open): ask for the glasses' microphone once via the Meta AI app
+                if config.glassesSpeech { Task { await rayBanManager.requestGlassesMicrophone() } }
+                // The iPhone mic is held open without glasses speech and released with it
+                if state == .idle { goIdle() }
+            }
         }
     }
 
@@ -89,6 +95,14 @@ final class SessionViewModel: ObservableObject {
     private let followUpTimeout: TimeInterval = 8
     /// After the double tap, wait this long for the question (as after "Hey Claude")
     private let gestureListenTimeout: TimeInterval = 7
+    /// Glasses speech: no text from the glasses within this time after a tap → iPhone mic instead
+    private let glassesSpeechTimeout: TimeInterval = 6
+    /// The current glasses listen is the follow-up after an answer (silence is normal there – no fallback)
+    private var glassesListenIsFollowUp = false
+    /// Battery log: every 10 min glasses % and iPhone % with what was running (mic held / glasses speech / idle)
+    private var batteryTimer: Timer?
+    private let batteryLogInterval: TimeInterval = 600
+    private var lastBatteryLogAt: Date = .distantPast
     /// Question for the capture button – `VisionIntent` recognizes from it that a photo is needed
     static let gesturePhotoQuestion = "What do you see?"
 
@@ -107,6 +121,7 @@ final class SessionViewModel: ObservableObject {
             rayBanManager.startMonitoringRegistration()
             // The glasses take priority: if paired, they are the camera (iPhone only as a fallback)
             if rayBanManager.isRegistered { activeFrameSource = .rayBan }
+            startBatteryLog()
         }
     }
 
@@ -148,6 +163,8 @@ final class SessionViewModel: ObservableObject {
         rayBanManager.configure(frameInterval: config.videoFrameInterval, jpegQuality: config.videoJPEGQuality)
         rayBanManager.tapToTalk = config.glassesTapToTalk
         rayBanManager.keepCameraForGestures = config.glassesKeepCamera
+        rayBanManager.buttonInputsEnabled = config.glassesButtons
+        rayBanManager.glassesSpeechEnabled = config.glassesSpeech
         rayBanManager.gesturesEnabled = config.glassesGestures
     }
 
@@ -186,8 +203,28 @@ final class SessionViewModel: ObservableObject {
         // Glasses on → mic open (idle); glasses off / folded → mic closed, orange dot gone
         rayBanManager.onWornChanged = { [weak self] _ in
             guard let self, !self.speechManager.isSpeaking, !self.speechManager.isListening,
-                  self.state != .disconnected else { return }
+                  !self.rayBanManager.isListeningOnGlasses, self.state != .disconnected else { return }
             self.goIdle()
+        }
+        // Glasses speech (beta): the glasses send the text – it takes the same way as a sentence from the iPhone mic
+        rayBanManager.onGlassesSpeechPartial = { [weak self] text in
+            guard let self, self.state == .listening else { return }
+            self.currentTranscription = text
+            if VisionIntent.needsImage(text) { self.rayBanManager.prepareCapture() }
+        }
+        rayBanManager.onGlassesSpeechFinal = { [weak self] text in
+            Task { await self?.handleUserSpeech(text) }
+        }
+        rayBanManager.onGlassesSpeechEnded = { [weak self] reason in
+            guard let self, self.state == .listening else { return }
+            self.currentTranscription = ""
+            if self.glassesListenIsFollowUp {
+                // Nothing said after the answer – normal, back to rest
+                self.goIdle()
+                return
+            }
+            self.rayBanManager.logGesture("Glasses speech: falling back to the iPhone mic (\(reason))")
+            self.startListening(noSpeechTimeout: self.gestureListenTimeout)
         }
 
         cameraManager.$connectionStatus
@@ -216,6 +253,7 @@ final class SessionViewModel: ObservableObject {
         NotificationCenter.default.publisher(for: .audioInterruptionBegan)
             .sink { [weak self] _ in
                 self?.speechManager.stopListening()
+                self?.rayBanManager.cancelGlassesListen()
                 self?.speechManager.stopSpeaking()
                 if self?.isConnected == true { self?.state = .idle }
             }
@@ -303,7 +341,11 @@ final class SessionViewModel: ObservableObject {
             if self.config.autoListen && self.canTalk {
                 // Wait briefly for a follow-up, then back to rest. Always with a timeout: without the
                 // wake word an open-ended follow-up would send any later talk nearby to Claude.
-                self.startListening(noSpeechTimeout: self.followUpTimeout)
+                if self.usesGlassesSpeech {
+                    self.startGlassesListening(followUp: true)
+                } else {
+                    self.startListening(noSpeechTimeout: self.followUpTimeout)
+                }
             } else {
                 self.goIdle()
             }
@@ -347,10 +389,55 @@ final class SessionViewModel: ObservableObject {
         return config.wakeWordEnabled ? .standby : .idle
     }
 
-    /// Mic held open (idle) only while the glasses are on the face and a tap should start Claude
+    /// Glasses speech (beta) is on and the glasses are the source: the glasses recognize the speech themselves
+    private var usesGlassesSpeech: Bool {
+        config.glassesSpeech && config.glassesGestures && activeFrameSource == .rayBan
+    }
+
+    /// Mic held open (idle) only while the glasses are on the face and a tap should start Claude.
+    /// Not with glasses speech: there the iPhone mic is not needed, so no orange dot.
     private var shouldHoldMicIdle: Bool {
         canTalk && !config.wakeWordEnabled && config.glassesGestures && config.glassesTapToTalk
-            && activeFrameSource == .rayBan && rayBanManager.glassesWorn
+            && !config.glassesSpeech && activeFrameSource == .rayBan && rayBanManager.glassesWorn
+    }
+
+    /// What is running right now – tag for the battery log
+    private var batteryTag: String {
+        if speechManager.holdingIdle { return "mic held" }
+        if config.wakeWordEnabled && canTalk { return "wake word" }
+        if usesGlassesSpeech && rayBanManager.glassesWorn { return "glasses speech" }
+        return "idle"
+    }
+
+    private func startBatteryLog() {
+        UIDevice.current.isBatteryMonitoringEnabled = true
+        batteryTimer?.invalidate()
+        batteryTimer = Timer.scheduledTimer(withTimeInterval: batteryLogInterval, repeats: true) { [weak self] _ in
+            Task { @MainActor in self?.logBattery() }
+        }
+    }
+
+    /// One line to the gesture log and to Documents/battery_log.csv (time, glasses %, iPhone %, charging, tag).
+    /// The timer only runs while iOS lets the app run, so a missed slot is caught up at the next tap or app open.
+    private func logBattery(onlyIfDue: Bool = false) {
+        if onlyIfDue, Date().timeIntervalSince(lastBatteryLogAt) < batteryLogInterval { return }
+        lastBatteryLogAt = Date()
+        let glasses = rayBanManager.batteryLevel.map { "\($0)" } ?? "?"
+        let level = UIDevice.current.batteryLevel
+        let phone = level < 0 ? "?" : "\(Int((level * 100).rounded()))"
+        let charging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
+        let tag = batteryTag
+        rayBanManager.logGesture("Battery: glasses \(glasses)% · iPhone \(phone)%\(charging ? " (charging)" : "") · \(tag)")
+        guard let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
+        let file = folder.appendingPathComponent("battery_log.csv")
+        let line = "\(ISO8601DateFormatter().string(from: Date())),\(glasses),\(phone),\(charging ? 1 : 0),\(tag)\n"
+        if let handle = try? FileHandle(forWritingTo: file) {
+            defer { try? handle.close() }
+            _ = try? handle.seekToEnd()
+            try? handle.write(contentsOf: Data(line.utf8))
+        } else {
+            try? Data(("time,glasses_pct,iphone_pct,iphone_charging,tag\n" + line).utf8).write(to: file)
+        }
     }
 
     /// Back to the resting state – with the wake word, the app listens for "Hey Claude" again.
@@ -397,7 +484,9 @@ final class SessionViewModel: ObservableObject {
                 rayBanManager.restoreGestureSession()
                 if config.glassesGestures { rayBanManager.reattachGestures(reason: "app opened") }
             }
-            if !speechManager.isSpeaking, !speechManager.isListening, state != .disconnected { goIdle() }
+            if !speechManager.isSpeaking, !speechManager.isListening, !rayBanManager.isListeningOnGlasses,
+               state != .disconnected { goIdle() }
+            logBattery(onlyIfDue: true)
         default:
             break
         }
@@ -558,8 +647,9 @@ final class SessionViewModel: ObservableObject {
 
     /// Microphone button: listen immediately in standby or idle, cancel while listening
     func toggleListening() {
-        if speechManager.listenMode == .command {
+        if speechManager.listenMode == .command || rayBanManager.isListeningOnGlasses {
             speechManager.stopListening()
+            rayBanManager.cancelGlassesListen()
             goIdle()
         } else {
             startListening()
@@ -576,6 +666,17 @@ final class SessionViewModel: ObservableObject {
             rayBanManager.logGesture("Listen failed: \(error.localizedDescription)")
             goIdle()
         }
+    }
+
+    /// Glasses speech (beta): one sentence from the glasses' own recognition. The session is resumed
+    /// by the glasses manager; if no text comes, `onGlassesSpeechEnded` falls back to the iPhone mic.
+    private func startGlassesListening(followUp: Bool) {
+        speechManager.stopSpeaking()
+        speechManager.stopListening()
+        glassesListenIsFollowUp = followUp
+        state = .listening
+        errorMessage = nil
+        rayBanManager.listenOnGlasses(noResultTimeout: followUp ? followUpTimeout : glassesSpeechTimeout)
     }
 
     func interruptSpeaking() {
@@ -605,7 +706,12 @@ final class SessionViewModel: ObservableObject {
         switch gesture {
         case .listen:
             AudioServicesPlaySystemSound(1113) // short "listening" tone
-            startListening(noSpeechTimeout: gestureListenTimeout)
+            logBattery(onlyIfDue: true)
+            if usesGlassesSpeech {
+                startGlassesListening(followUp: false)
+            } else {
+                startListening(noSpeechTimeout: gestureListenTimeout)
+            }
         case .photo:
             speechManager.stopSpeaking()
             rayBanManager.prepareCapture() // Wake the camera before the question goes out
@@ -613,6 +719,7 @@ final class SessionViewModel: ObservableObject {
         case .cancel:
             speechManager.stopSpeaking()
             speechManager.stopListening()
+            rayBanManager.cancelGlassesListen()
             goIdle()
         }
     }
@@ -817,6 +924,7 @@ final class SessionViewModel: ObservableObject {
 
     private func speak(_ text: String, audioPath: String?, audioData: Data? = nil) {
         speechManager.stopListening()
+        rayBanManager.cancelGlassesListen()
         state = .speaking
         if let audioData {
             speechManager.playAudioData(audioData)
