@@ -301,8 +301,9 @@ final class SessionViewModel: ObservableObject {
             guard let self, self.state == .speaking else { return }
             // canTalk instead of isConnected – otherwise there was never a follow-up without a PC (direct)
             if self.config.autoListen && self.canTalk {
-                // Wait briefly for a follow-up – with the wake word, return to standby afterwards
-                self.startListening(noSpeechTimeout: self.config.wakeWordEnabled ? self.followUpTimeout : nil)
+                // Wait briefly for a follow-up, then back to rest. Always with a timeout: without the
+                // wake word an open-ended follow-up would send any later talk nearby to Claude.
+                self.startListening(noSpeechTimeout: self.followUpTimeout)
             } else {
                 self.goIdle()
             }
