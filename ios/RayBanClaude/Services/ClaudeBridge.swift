@@ -31,6 +31,10 @@ final class ClaudeBridge: NSObject, ObservableObject {
         let audioData: Data?
         let replyTo: String?
         let attachments: [Attachment]
+        /// Only the short "Checking that now." note – the real answer follows as a second reply
+        var interim = false
+        /// Sent again by the PC because the app never confirmed it (app was asleep or offline)
+        var redelivered = false
     }
 
     var onReply: ((Reply) -> Void)?
@@ -56,7 +60,20 @@ final class ClaudeBridge: NSObject, ObservableObject {
     /// Set on 401/429 – then do not reconnect endlessly, leave the message in place
     private var authFailure: String?
     private var pingTimer: Timer?
-    private let maxReconnectAttempts = Int.max // keep trying every 30 s; the PC session restarts
+    private let maxReconnectAttempts = Int.max // keep trying; the PC session restarts
+    /// The PC drops a silent socket after 120 s – one ping every 50 s is enough (it used to be every 25 s,
+    /// which keeps the mobile radio awake all day when the app runs in the background)
+    private let pingInterval: TimeInterval = 50
+    /// Last sign of life from the PC (any message or pong)
+    private var lastAliveAt = Date.distantPast
+    /// Younger than this, the socket counts as alive without asking
+    private let aliveWindow: TimeInterval = 20
+    /// What the PC server understands (from its status message) – e.g. "reply_ack"
+    private var serverCaps: Set<String> = []
+    /// Replies already handed to the app – a reply that the PC sends again is not spoken twice
+    private var seenReplyIds: [String] = []
+    /// What this app understands – the PC only sends unconfirmed replies again to apps that confirm them
+    static let appCaps = ["reply_ack", "interim"]
 
     /// Address currently being connected to or connected with
     private var activeHost = ""
@@ -88,6 +105,61 @@ final class ClaudeBridge: NSObject, ObservableObject {
         let remote = config.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard config.hasRemoteHost else { return [lan] }
         return onLocalNetwork ? [lan, remote] : [remote]
+    }
+
+    /// The PC keeps a reply until the app confirms it, and sends it again after a reconnect
+    var serverRedeliversReplies: Bool { serverCaps.contains("reply_ack") }
+
+    /// Paired with a PC and allowed to reconnect on its own (not switched off by hand, token not refused)
+    var canReconnect: Bool {
+        config.connectionMode == .channel && !isManualDisconnect && authFailure == nil
+            && config.baseURL != nil && !config.channelToken.isEmpty
+    }
+
+    /// Make sure the link to the PC really works before a question goes out. iOS suspends the app in the
+    /// background, so the socket can be dead without anyone having noticed: ask it (ping, 2 s), and
+    /// reconnect at once instead of waiting for the next slow retry.
+    /// - Returns: true when connected within `timeout`
+    func ensureConnected(timeout: TimeInterval = 6) async -> Bool {
+        guard config.connectionMode == .channel else { return state == .connected }
+        var dead = false
+        if state == .connected, let socket = webSocket {
+            if Date().timeIntervalSince(lastAliveAt) < aliveWindow { return true }
+            if await Self.pong(from: socket, within: 2) {
+                lastAliveAt = Date()
+                return true
+            }
+            // Someone else already replaced the socket while we waited → just wait for that one
+            dead = socket === webSocket
+            if dead { print("[Connection] Socket is dead (no pong) – reconnecting") }
+        }
+        guard canReconnect else { return false }
+        if dead || (state != .connecting && state != .connected) {
+            reconnectWork?.cancel()
+            reconnectWork = nil
+            reconnectAttempts = 0
+            hostQueue.removeAll()
+            openWebSocket()
+        }
+        let deadline = Date().addingTimeInterval(timeout)
+        while Date() < deadline {
+            if state == .connected { return true }
+            if authFailure != nil { return false }
+            try? await Task.sleep(nanoseconds: 100_000_000)
+        }
+        return state == .connected
+    }
+
+    private static func pong(from socket: URLSessionWebSocketTask, within seconds: TimeInterval) async -> Bool {
+        await withCheckedContinuation { (continuation: CheckedContinuation<Bool, Never>) in
+            let once = OnceFlag()
+            socket.sendPing { error in
+                if once.take() { continuation.resume(returning: error == nil) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + seconds) {
+                if once.take() { continuation.resume(returning: false) }
+            }
+        }
     }
 
     /// App came back to the foreground: if the link dropped (PC restarted, phone slept), reconnect at once.
@@ -241,10 +313,12 @@ final class ClaudeBridge: NSObject, ObservableObject {
         guard let data = text.data(using: .utf8),
               let json = try? JSONSerialization.jsonObject(with: data) as? [String: Any],
               let type = json["type"] as? String else { return }
+        lastAliveAt = Date()
 
         switch type {
         case "status":
             if json["status"] as? String == "connected" {
+                serverCaps = Set(json["caps"] as? [String] ?? [])
                 isRemote = activeHost != config.gatewayHost.trimmingCharacters(in: .whitespacesAndNewlines)
                 hostQueue.removeAll()
                 state = .connected
@@ -259,13 +333,24 @@ final class ClaudeBridge: NSObject, ObservableObject {
                 guard let name = f["name"] as? String, let url = f["url"] as? String else { return nil }
                 return Attachment(name: name, path: url)
             }
+            let id = json["id"] as? String ?? UUID().uuidString
+            // Confirm it, so the PC does not send it again after the next reconnect
+            if serverCaps.contains("reply_ack") {
+                Task { try? await self.sendJSON(["type": "reply_ack", "id": id]) }
+            }
+            // Already spoken (the confirmation got lost) → not a second time
+            guard !seenReplyIds.contains(id) else { return }
+            seenReplyIds.append(id)
+            if seenReplyIds.count > 30 { seenReplyIds.removeFirst(seenReplyIds.count - 30) }
             onReply?(Reply(
-                id: json["id"] as? String ?? UUID().uuidString,
+                id: id,
                 text: json["text"] as? String ?? "",
                 audioPath: json["audio_url"] as? String,
                 audioData: (json["audio_b64"] as? String).flatMap { Data(base64Encoded: $0) },
                 replyTo: json["reply_to"] as? String,
-                attachments: files
+                attachments: files,
+                interim: json["interim"] as? Bool ?? false,
+                redelivered: json["redelivered"] as? Bool ?? false
             ))
         case "edit":
             if let id = json["id"] as? String, let newText = json["text"] as? String { onEdit?(id, newText) }
@@ -344,7 +429,10 @@ final class ClaudeBridge: NSObject, ObservableObject {
             return
         }
         reconnectAttempts += 1
-        let delay = min(pow(2.0, Double(reconnectAttempts - 1)), 30.0)
+        // 1, 2, 4 … 30 s at first. PC still gone after that: every 2 min, later every 5 min – not every 30 s
+        // all day (battery). A tap on the glasses or opening the app reconnects at once anyway.
+        let ceiling = reconnectAttempts > 20 ? 300.0 : (reconnectAttempts > 8 ? 120.0 : 30.0)
+        let delay = min(pow(2.0, Double(min(reconnectAttempts - 1, 10))), ceiling)
         let work = DispatchWorkItem { [weak self] in
             Task { @MainActor [weak self] in
                 guard let self else { return }
@@ -359,11 +447,14 @@ final class ClaudeBridge: NSObject, ObservableObject {
 
     private func startPingTimer() {
         pingTimer?.invalidate()
-        pingTimer = Timer.scheduledTimer(withTimeInterval: 25, repeats: true) { [weak self] _ in
+        pingTimer = Timer.scheduledTimer(withTimeInterval: pingInterval, repeats: true) { [weak self] _ in
             Task { @MainActor [weak self] in
                 guard let socket = self?.webSocket else { return }
                 socket.sendPing { error in
-                    guard let error else { return }
+                    guard let error else {
+                        Task { @MainActor [weak self] in self?.lastAliveAt = Date() }
+                        return
+                    }
                     print("[Connection] Ping failed: \(error.localizedDescription)")
                     // Don't leave a dead connection standing (e.g. tunnel gone)
                     Task { @MainActor [weak self] in
@@ -407,6 +498,9 @@ final class ClaudeBridge: NSObject, ObservableObject {
         ]
         if let image = message.image { payload["image"] = image.base64EncodedString() }
         if let reply = message.inReplyTo { payload["in_reply_to"] = reply }
+        // Context for Claude: the phone's local time and time zone ("what time is it", "tomorrow")
+        payload["local_time"] = Self.localTime()
+        payload["time_zone"] = TimeZone.current.identifier
         try await sendJSON(payload)
     }
 
@@ -422,8 +516,18 @@ final class ClaudeBridge: NSObject, ObservableObject {
     /// Memory list to the PC – Claude gets it with the next message (only in the PC's memory)
     func sendMemory(_ items: [String], enabled: Bool) async throws {
         guard state == .connected, config.connectionMode == .channel else { return }
-        try await sendJSON(["type": "memory_sync", "items": enabled ? items : [], "enabled": enabled])
+        // "caps" tells the PC what this app understands (older servers ignore the field)
+        try await sendJSON(["type": "memory_sync", "items": enabled ? items : [], "enabled": enabled, "caps": Self.appCaps])
     }
+
+    private static let localTimeFormat: DateFormatter = {
+        let f = DateFormatter()
+        f.locale = Locale(identifier: "en_US_POSIX")
+        f.dateFormat = "EEEE, d MMM yyyy, HH:mm"
+        return f
+    }()
+
+    private static func localTime() -> String { localTimeFormat.string(from: Date()) }
 
     private func sendJSON(_ payload: [String: Any]) async throws {
         guard let socket = webSocket else { throw BridgeError.notConnected }
@@ -442,6 +546,7 @@ final class ClaudeBridge: NSObject, ObservableObject {
         var fields: [(String, String)] = [
             ("id", message.id), ("text", message.text), ("source", message.source.wireName),
             ("mode", message.mode.name), ("mode_prompt", message.mode.systemPrompt),
+            ("local_time", Self.localTime()), ("time_zone", TimeZone.current.identifier),
         ]
         if let reply = message.inReplyTo { fields.append(("in_reply_to", reply)) }
 
@@ -530,6 +635,20 @@ extension ClaudeBridge: URLSessionWebSocketDelegate {
             self.reconnectWork = nil
             self.state = .failed(message)
         }
+    }
+}
+
+/// Lets exactly one of two racing callbacks through (pong or timeout)
+final class OnceFlag: @unchecked Sendable {
+    private let lock = NSLock()
+    private var taken = false
+
+    func take() -> Bool {
+        lock.lock()
+        defer { lock.unlock() }
+        if taken { return false }
+        taken = true
+        return true
     }
 }
 

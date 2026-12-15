@@ -5,6 +5,7 @@ import MWDATCore
 import MWDATCamera
 import MWDATInputs
 import MWDATSpeech
+import CallKit
 
 /// Glasses gestures the app understands (translated from `MWDATInputs.InputEvent`)
 enum GlassesGesture: Equatable {
@@ -215,7 +216,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// The finished sentence – goes the same way as a sentence from the iPhone mic
     var onGlassesSpeechFinal: ((String) -> Void)?
     /// Ended without a sentence (error, nothing heard) – the flow controller falls back to the iPhone mic
-    var onGlassesSpeechEnded: ((_ reason: String) -> Void)?
+    /// `recognizerRan`: the glasses did listen and just heard nothing (then the iPhone mic would not help either)
+    var onGlassesSpeechEnded: ((_ reason: String, _ recognizerRan: Bool) -> Void)?
     /// A sentence is currently expected from the glasses
     private(set) var isListeningOnGlasses = false
     /// Test: stay paused while the glasses listen and resume when the sentence is in, so only Meta's own
@@ -249,6 +251,13 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// The recognizer on the glasses reported `started` for this request
     private var speechStarted = false
     private var speechHeard = ""
+    /// Text the glasses already marked as final in this request (he may go on talking after a pause)
+    private var speechCommitted = ""
+    /// The recognizer on the glasses ran at some point in this request (then silence is just silence)
+    private var speechRan = false
+    /// How long to wait for more after the glasses marked a text as final. He pauses to think – a final
+    /// text is not the end of the question. Set from the pause slider.
+    var speechPauseTolerance: TimeInterval = 1.0
     private var speechAttachError: String?
     private var speechMicGranted = false
     private var speechWatchdog: Task<Void, Never>?
@@ -279,6 +288,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var inputsAttachTask: Task<Void, Never>?
     private nonisolated let gate = FrameGate()
     private var photoWaiter: CheckedContinuation<Data?, Never>?
+    private var photoRequestID = 0
+    /// Phone calls: the glasses pause the session on their own then – that is not a tap
+    private let callObserver = CXCallObserver()
+    private var phoneCallActive: Bool { callObserver.calls.contains { !$0.hasEnded } }
     /// Glasses are selected as the image source and ready (camera only starts on demand)
     private var isArmed = false
     /// Released before the app is suspended – don't reopen a session on its own
@@ -550,6 +563,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private func takePhoto() async -> Data? {
         guard let stream = camera?.stream, stream.state == .streaming else { return latestFrame }
         photoWaiter?.resume(returning: nil)
+        photoRequestID += 1
+        let request = photoRequestID
         let photo: Data? = await withCheckedContinuation { continuation in
             photoWaiter = continuation
             if !stream.capturePhoto(format: .jpeg) {
@@ -558,7 +573,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
             Task { [weak self, photoTimeout] in
                 try? await Task.sleep(nanoseconds: photoTimeout)
-                self?.resolvePhoto(nil)
+                // Only this photo's own timeout may end the wait – an old one used to cancel the next photo
+                guard let self, self.photoRequestID == request else { return }
+                self.resolvePhoto(nil)
             }
         }
         // A photo from the glasses wins; the video frame is only the fallback
@@ -995,6 +1012,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// after putting the glasses on, or with the glasses off, are not taken as a tap.
     private func handleDevicePause(of session: DeviceSession) {
         guard gesturesEnabled else { return }
+        guard !phoneCallActive else {
+            // Never listen in on a call and never fight the glasses over it – a tap after the call works again
+            logGesture("Pause during a phone call – not taken as a tap, no resume")
+            return
+        }
         let now = Date()
         let worn = !(lastDonState?.hasSuffix("doffed") ?? false)
         let settled = now.timeIntervalSince(sessionStartedAt) > 3 && now.timeIntervalSince(lastDonChangeAt) > 3
@@ -1346,7 +1368,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         let id = speechListenID
         isListeningOnGlasses = true
         speechStarted = false
+        speechRan = false
         speechHeard = ""
+        speechCommitted = ""
         speechAttachError = nil
         let sessionLabel = deviceSession.map { "\($0.state)" } ?? "none"
         logGesture("Glasses speech: requested (session \(sessionLabel))")
@@ -1506,7 +1530,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         logGesture("Glasses speech: state \(label)")
         if started {
             speechStarted = true
-            if isListeningOnGlasses { logGesture("Glasses speech: started – speak now") }
+            if isListeningOnGlasses {
+                speechRan = true
+                logGesture("Glasses speech: started – speak now")
+            }
         } else if stopped {
             // `stopped` is also the initial state – only a recognizer that was listening counts
             guard speechStarted else { return }
@@ -1515,8 +1542,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             if speechHeard.isEmpty {
                 endGlassesSpeech(reason: "the glasses stopped the recognizer without any text")
             } else {
-                logGesture("Glasses speech: recognizer stopped – taking the text so far")
-                deliverGlassesSpeech(speechHeard)
+                // The glasses ended their sentence. He may only be thinking: keep the text, listen again,
+                // and send it when the pause is over (no early cut-off).
+                speechCommitted = speechHeard
+                logGesture("Glasses speech: recognizer stopped – listening on for \(String(format: "%.1f", speechPauseTolerance)) s")
+                speech?.start()
+                scheduleGlassesDelivery(after: speechPauseTolerance, why: "pause is over")
             }
         }
     }
@@ -1536,23 +1567,42 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         guard attachID == speechAttachID, isListeningOnGlasses else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
-        speechHeard = trimmed
+        // Earlier final parts stay: either the glasses send the whole text again, or only the new part
+        let full = Self.joinSpeech(speechCommitted, trimmed)
+        speechHeard = full
         lastGestureAt = Date()
+        onGlassesSpeechPartial?(full)
         if isFinal {
-            deliverGlassesSpeech(trimmed)
-            return
+            // Final for the glasses is not final for him – he pauses to think. Wait for more first.
+            speechCommitted = full
+            logGesture("Glasses speech: final part \"\(trimmed.prefix(80))\" – waiting \(String(format: "%.1f", speechPauseTolerance)) s for more")
+            scheduleGlassesDelivery(after: speechPauseTolerance, why: "pause is over")
+        } else {
+            logGesture("Glasses speech: partial \"\(trimmed.prefix(80))\"")
+            // If the glasses never mark a text as final, the last partial text counts after a longer pause
+            scheduleGlassesDelivery(after: max(Double(speechFinalWait) / 1_000_000_000, speechPauseTolerance + 1), why: "no final text")
         }
-        logGesture("Glasses speech: partial \"\(trimmed.prefix(80))\"")
-        onGlassesSpeechPartial?(trimmed)
-        // If the glasses never mark a text as final, the last partial text counts after a pause
+    }
+
+    /// Send the text so far when nothing new arrives for `delay` (every new text starts the wait again)
+    private func scheduleGlassesDelivery(after delay: TimeInterval, why: String) {
         speechFinalTask?.cancel()
         let id = speechListenID
-        speechFinalTask = Task { [weak self, speechFinalWait] in
-            try? await Task.sleep(nanoseconds: speechFinalWait)
+        speechFinalTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(delay * 1_000_000_000))
             guard !Task.isCancelled, let self, self.speechListenID == id, self.isListeningOnGlasses else { return }
-            self.logGesture("Glasses speech: no final text after 2 s – taking the partial text")
+            self.logGesture("Glasses speech: \(why) – sending")
             self.deliverGlassesSpeech(self.speechHeard)
         }
+    }
+
+    /// "what is the weather" + "in Agra tomorrow" → one sentence; a text that already starts with the
+    /// earlier part (the glasses sent everything again) is taken as it is.
+    private static func joinSpeech(_ earlier: String, _ new: String) -> String {
+        guard !earlier.isEmpty else { return new }
+        if new.lowercased().hasPrefix(earlier.lowercased()) { return new }
+        if earlier.lowercased().hasSuffix(new.lowercased()) { return earlier }
+        return earlier + " " + new
     }
 
     private func deliverGlassesSpeech(_ text: String) {
@@ -1570,9 +1620,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         isListeningOnGlasses = false
         cancelGlassesSpeechTimers()
         speech?.stop()
-        logGesture("Glasses speech: failed – \(reason)")
+        logGesture("Glasses speech: \(speechRan ? "nothing heard" : "failed") – \(reason)")
         endHeldPause(gotIt: false)
-        onGlassesSpeechEnded?(reason)
+        onGlassesSpeechEnded?(reason, speechRan)
     }
 
     // MARK: - Device state (name, battery, temples)
@@ -1592,6 +1642,25 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         device.addDeviceStateListener { [weak self] state in
             Task { @MainActor [weak self] in self?.apply(state) }
         }.store(in: deviceTokens)
+    }
+
+    private var loggedMissingBattery = false
+
+    /// Battery of the glasses in percent, asked fresh: the state listener and the SDK's device list can
+    /// each know it – the battery log showed "?" with the listener value alone.
+    func currentBatteryLevel() -> Int? {
+        var levels: [Int] = []
+        if let level = batteryLevel { levels.append(level) }
+        if WearablesSupport.isConfigured {
+            for identifier in Wearables.shared.devices {
+                guard let device = Wearables.shared.deviceForIdentifier(identifier) else { continue }
+                let level: Int? = device.batteryLevel
+                if let level { levels.append(level) }
+            }
+        }
+        let known = levels.first { $0 > 0 } ?? levels.first { $0 >= 0 }
+        if let known, batteryLevel == nil { batteryLevel = known }
+        return known
     }
 
     /// Last seen wear state ("donned"/"doffed"), read reflectively so it also builds on SDKs without it
@@ -1628,7 +1697,14 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         // Temples open again or glasses reconnected → rebuild the gesture session
         let returned = (state.hingeState == .open && hingesOpen == false)
             || (state.linkState == .connected && !hasActiveDevice)
-        batteryLevel = state.batteryLevel
+        // Keep the last known level: a later state without a level must not wipe it
+        let level: Int? = state.batteryLevel
+        if let level, level >= 0 { batteryLevel = level }
+        if level == nil, !loggedMissingBattery {
+            // Battery log showed "?": write once what the glasses really report
+            loggedMissingBattery = true
+            logGesture("Device state without battery level: \(String(describing: state).prefix(300))")
+        }
         hasActiveDevice = state.linkState == .connected
         switch state.hingeState {
         case .open: hingesOpen = true

@@ -20,6 +20,7 @@ final class LocationProvider: NSObject {
     func currentAddress() async throws -> String {
         if manager.authorizationStatus == .notDetermined {
             await withCheckedContinuation { continuation in
+                authorizationWaiter?.resume() // a second question while the system dialog is open
                 authorizationWaiter = continuation
                 manager.requestWhenInUseAuthorization()
             }
@@ -30,14 +31,20 @@ final class LocationProvider: NSObject {
         let location = try await withCheckedThrowingContinuation { continuation in
             locationWaiter?.resume(throwing: LocationError.unavailable)
             locationWaiter = continuation
+            requestID += 1
+            let request = requestID
             manager.requestLocation()
             Task { [weak self, timeout] in
                 try? await Task.sleep(nanoseconds: timeout)
-                self?.finish(.failure(LocationError.unavailable))
+                // Only this request's own timeout – an old one used to fail the next request early
+                guard let self, self.requestID == request else { return }
+                self.finish(.failure(LocationError.unavailable))
             }
         }
         return await Self.address(for: location)
     }
+
+    private var requestID = 0
 
     private func finish(_ result: Result<CLLocation, Error>) {
         locationWaiter?.resume(with: result)

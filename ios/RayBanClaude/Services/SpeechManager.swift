@@ -65,7 +65,9 @@ final class AudioDataPlayer: NSObject, AVAudioPlayerDelegate {
 
     /// Plays in the existing voice chat session – no switching to `.playback`
     /// (that broke the Bluetooth route on the glasses).
-    func play(data: Data, completion: @escaping () -> Void) {
+    /// - Parameter onFailure: the audio could not be started (e.g. iOS refused the audio session in the
+    ///   background). Without it, `completion` is called as if the audio had been played.
+    func play(data: Data, onFailure: ((String) -> Void)? = nil, completion: @escaping () -> Void) {
         stop()
         do {
             try AudioSessionManager.shared.configureForVoiceChat()
@@ -73,12 +75,20 @@ final class AudioDataPlayer: NSObject, AVAudioPlayerDelegate {
             player.delegate = self
             self.player = player
             self.completion = completion
-            if !player.play() { finish() }
+            if !player.play() {
+                // Started nothing – say so instead of ending silently
+                self.completion = nil
+                self.player = nil
+                if let onFailure { onFailure("player did not start") } else { completion() }
+            }
         } catch {
             print("[Audio] Playback failed: \(error)")
-            completion()
+            if let onFailure { onFailure(error.localizedDescription) } else { completion() }
         }
     }
+
+    /// Nothing is being played right now
+    var isIdle: Bool { player == nil }
 
     /// Cancels without triggering the completion callback (otherwise listening would start twice).
     func stop() {
@@ -148,6 +158,8 @@ final class SpeechManager: NSObject, ObservableObject {
     private var elevenLabsClient: ElevenLabsTTSClient?
     private var elevenLabsVoiceId: String = ElevenLabsVoice.allVoices[0].id
     private let appleSynthesizer = AVSpeechSynthesizer()
+    /// Every answer gets a number – a slower, older audio must not talk over a newer one
+    private var speakGeneration = 0
 
     private var silenceTimer: Timer?
     private var noSpeechTimer: Timer?
@@ -489,14 +501,19 @@ final class SpeechManager: NSObject, ObservableObject {
     func speak(_ text: String) {
         stopSpeaking()
         isSpeaking = true
+        speakGeneration += 1
+        let generation = speakGeneration
         if let client = elevenLabsClient {
             Task {
                 do {
                     let audio = try await client.synthesize(text: text, voiceId: elevenLabsVoiceId)
-                    guard isSpeaking else { return }
-                    AudioDataPlayer.shared.play(data: audio) { [weak self] in self?.finishSpeaking() }
+                    // A newer answer started in the meantime → this one stays silent
+                    guard isSpeaking, speakGeneration == generation else { return }
+                    AudioDataPlayer.shared.play(data: audio, onFailure: { [weak self] reason in
+                        self?.audioFailed(reason, fallbackText: text, generation: generation)
+                    }, completion: { [weak self] in self?.finishSpeaking() })
                 } catch {
-                    guard isSpeaking else { return }
+                    guard isSpeaking, speakGeneration == generation else { return }
                     speakWithApple(text)
                 }
             }
@@ -506,26 +523,90 @@ final class SpeechManager: NSObject, ObservableObject {
     }
 
     /// Play voice audio (MP3) that arrived inside the PC's reply.
-    func playAudioData(_ data: Data) {
+    /// - Parameter fallbackText: spoken with the iPhone voice if the audio cannot be played
+    func playAudioData(_ data: Data, fallbackText: String? = nil) {
         stopSpeaking()
         isSpeaking = true
-        AudioDataPlayer.shared.play(data: data) { [weak self] in self?.finishSpeaking() }
+        speakGeneration += 1
+        let generation = speakGeneration
+        AudioDataPlayer.shared.play(data: data, onFailure: { [weak self] reason in
+            self?.audioFailed(reason, fallbackText: fallbackText, generation: generation)
+        }, completion: { [weak self] in self?.finishSpeaking() })
     }
+
+    /// The voice audio could not be started: note it (visible in the transcript) and try the iPhone voice
+    private func audioFailed(_ reason: String, fallbackText: String?, generation: Int) {
+        guard isSpeaking, speakGeneration == generation else { return }
+        onVoiceNote?("Voice audio could not be played (\(reason)) – using the iPhone voice")
+        if let fallbackText, !fallbackText.isEmpty {
+            speakWithApple(fallbackText)
+        } else {
+            finishSpeaking()
+        }
+    }
+
+    // MARK: Keep-alive while Claude is thinking
+
+    /// iOS suspends an app in the background within seconds unless it plays or records audio. With the
+    /// iPhone locked and no mic open (glasses speech), a slow answer would then arrive at a sleeping app
+    /// and never be spoken. So while Claude is thinking, the app plays silence – only for those seconds.
+    private var keepAlivePlayer: AVAudioPlayer?
+
+    /// - Returns: false if iOS refused the audio (then the answer may only be spoken after the next tap)
+    @discardableResult
+    func startThinkingKeepAlive() -> Bool {
+        if keepAlivePlayer?.isPlaying == true { return true }
+        do {
+            try AudioSessionManager.shared.configureForVoiceChat()
+            let player = try AVAudioPlayer(data: Self.silenceWAV)
+            player.numberOfLoops = -1
+            player.volume = 0
+            guard player.play() else { return false }
+            keepAlivePlayer = player
+            return true
+        } catch {
+            print("[Audio] Keep-alive not possible: \(error)")
+            return false
+        }
+    }
+
+    func stopThinkingKeepAlive() {
+        keepAlivePlayer?.stop()
+        keepAlivePlayer = nil
+    }
+
+    /// One second of silence (16-bit mono, 8 kHz)
+    private static let silenceWAV: Data = {
+        let sampleRate: UInt32 = 8000
+        let byteCount = sampleRate * 2
+        var data = Data()
+        func append<T: FixedWidthInteger>(_ value: T) { withUnsafeBytes(of: value.littleEndian) { data.append(contentsOf: $0) } }
+        data.append(contentsOf: Array("RIFF".utf8)); append(UInt32(36) + byteCount)
+        data.append(contentsOf: Array("WAVEfmt ".utf8)); append(UInt32(16)); append(UInt16(1)); append(UInt16(1))
+        append(sampleRate); append(sampleRate * 2); append(UInt16(2)); append(UInt16(16))
+        data.append(contentsOf: Array("data".utf8)); append(byteCount)
+        data.append(Data(count: Int(byteCount)))
+        return data
+    }()
 
     /// Play audio generated by the PC (channel mode, with token header).
     func playRemoteAudio(request: URLRequest, fallbackText: String) {
         stopSpeaking()
         isSpeaking = true
+        speakGeneration += 1
+        let generation = speakGeneration
         Task {
             do {
                 let (data, response) = try await URLSession.shared.data(for: request)
                 guard (response as? HTTPURLResponse)?.statusCode == 200 else { throw URLError(.badServerResponse) }
-                guard isSpeaking else { return }
-                AudioDataPlayer.shared.play(data: data) { [weak self] in self?.finishSpeaking() }
+                guard isSpeaking, speakGeneration == generation else { return }
+                AudioDataPlayer.shared.play(data: data, onFailure: { [weak self] reason in
+                    self?.audioFailed(reason, fallbackText: fallbackText, generation: generation)
+                }, completion: { [weak self] in self?.finishSpeaking() })
             } catch {
                 print("[Speech] Audio from the PC could not be played (\(error.localizedDescription)) – iPhone voice")
+                guard isSpeaking, speakGeneration == generation else { return }
                 onVoiceNote?("Voice audio from the PC failed (\(error.localizedDescription)) – using the iPhone voice")
-                guard isSpeaking else { return }
                 speakWithApple(fallbackText)
             }
         }
@@ -549,6 +630,13 @@ final class SpeechManager: NSObject, ObservableObject {
         utterance.voice = Self.bestVoice(for: languageCode)
         utterance.rate = AVSpeechUtteranceDefaultSpeechRate
         appleSynthesizer.speak(utterance)
+        // If iOS never starts the voice (no audio in the background), "Speaking" must not stay forever
+        let generation = speakGeneration
+        DispatchQueue.main.asyncAfter(deadline: .now() + 4) { [weak self] in
+            guard let self, self.isSpeaking, self.speakGeneration == generation, !self.appleSynthesizer.isSpeaking,
+                  AudioDataPlayer.shared.isIdle else { return }
+            self.finishSpeaking()
+        }
     }
 
     /// Best installed voice for the language (Premium > Enhanced > Standard)
