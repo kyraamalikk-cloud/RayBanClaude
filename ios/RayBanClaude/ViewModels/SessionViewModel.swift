@@ -3,6 +3,7 @@ import Combine
 import SwiftUI
 import UIKit
 import MWDATCore
+import AudioToolbox
 
 enum SessionState: String {
     case disconnected = "Disconnected"
@@ -365,7 +366,10 @@ final class SessionViewModel: ObservableObject {
             Task { await phoneActions.refreshTimers() }
             bridge.reconnectIfDropped()
             // If the glasses were released before suspending, the gestures come back now
-            if activeFrameSource == .rayBan, canTalk { rayBanManager.restoreGestureSession() }
+            if activeFrameSource == .rayBan, canTalk {
+                rayBanManager.restoreGestureSession()
+                if config.glassesGestures { rayBanManager.reattachGestures(reason: "app opened") }
+            }
             if !speechManager.isSpeaking, !speechManager.isListening, state != .disconnected { goIdle() }
         default:
             break
@@ -518,6 +522,7 @@ final class SessionViewModel: ObservableObject {
             errorMessage = nil
         } catch {
             errorMessage = error.localizedDescription
+            rayBanManager.logGesture("Listen failed: \(error.localizedDescription)")
             goIdle()
         }
     }
@@ -535,14 +540,20 @@ final class SessionViewModel: ObservableObject {
     /// Like Meta AI: double tap → listen immediately (no wake word, even in the middle of an answer),
     /// capture button → photo and "What do you see?", back → cancel.
     private func handleGlassesGesture(_ gesture: GlassesGesture) {
-        guard activeFrameSource == .rayBan else { return }
+        guard activeFrameSource == .rayBan else {
+            rayBanManager.logGesture("Ignored \(gesture): camera source is not Ray-Ban")
+            return
+        }
         guard canTalk else {
+            rayBanManager.logGesture("Ignored \(gesture): not connected")
             notice = "Not connected – pair with the PC or set up \"No PC\""
             return
         }
+        rayBanManager.logGesture("Action: \(gesture)")
         UIImpactFeedbackGenerator(style: .medium).impactOccurred()
         switch gesture {
         case .listen:
+            AudioServicesPlaySystemSound(1113) // short "listening" tone
             startListening(noSpeechTimeout: gestureListenTimeout)
         case .photo:
             speechManager.stopSpeaking()
