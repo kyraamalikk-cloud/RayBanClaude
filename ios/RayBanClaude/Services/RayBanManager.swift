@@ -53,6 +53,35 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     @Published private(set) var gesturesActive: Bool = false
     /// Why gestures don't work (e.g. not enabled)
     @Published private(set) var gestureHint: String?
+    /// Recent gesture diagnostics, newest first (shown in Settings)
+    @Published private(set) var gestureLog: [String] = []
+    /// Last time any gesture event arrived from the glasses
+    @Published private(set) var lastGestureAt: Date?
+
+    private static let logTimeFormat: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm:ss"; return f
+    }()
+
+    func logGesture(_ line: String) {
+        print("[Glasses] \(line)")
+        gestureLog.insert("\(Self.logTimeFormat.string(from: Date()))  \(line)", at: 0)
+        if gestureLog.count > 40 { gestureLog.removeLast(gestureLog.count - 40) }
+    }
+
+    /// Manually or automatically rebuild the gesture link (inputs only, session stays)
+    func reattachGestures(reason: String) {
+        logGesture("Reattach: \(reason)")
+        inputsBlocked = false
+        inputsRetries = 0
+        guard gesturesEnabled else { return }
+        if let session = deviceSession, session.state == .started {
+            inputsAttachTask?.cancel()
+            inputsAttachTask = nil
+            scheduleInputsAttach(to: session, waitForDevice: false)
+        } else {
+            ensureGestureSession(resetRetries: true)
+        }
+    }
     /// Recognized gesture – the flow controller decides what happens
     var onGesture: ((GlassesGesture) -> Void)?
     /// Gestures on: session stays open. Off (default): session only for the photo (as before gestures).
@@ -785,15 +814,17 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         do {
             attached = try session.addInputs(configuration: inputsConfig)
         } catch {
-            print("[Glasses] Gestures not attached: \(error.localizedDescription)")
+            logGesture("Attach failed: \(error.localizedDescription)")
             retryInputs(on: session)
             return
         }
         guard let attached else {
             // Session is running, but the glasses offer no gestures – a fact, not an error
             gestureHint = "These glasses report no gestures"
+            logGesture("Attach: glasses returned no inputs")
             return
         }
+        logGesture("Inputs attached")
         inputs = attached
         inputsLeftInactive = false
         // Subscribe right away – these publishers don't replay anything either
@@ -837,6 +868,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func handle(inputsState state: InputsState, of capability: Inputs) {
         guard inputs === capability, let session = deviceSession else { return }
+        logGesture("Inputs state: \(state)")
         switch state {
         case .active:
             inputsLeftInactive = true
@@ -858,7 +890,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func handle(inputsError error: InputsError, of capability: Inputs) {
         guard inputs === capability else { return }
-        print("[Glasses] Gesture error: \(error.description)")
+        logGesture("Inputs error: \(error.description)")
         switch error {
         case .permissionDenied:
             inputsBlocked = true
@@ -877,15 +909,17 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Translate a glasses gesture into the app's language. Everything is logged – how the real
     /// glasses split double press and swipe has not yet been measured on hardware.
     private func handle(inputEvent event: InputEvent) {
-        print("[Glasses] Gesture: \(event)")
+        lastGestureAt = Date()
+        logGesture("Event: \(event)")
         switch event {
         case .select:
             // Double tap on the touchpad (single tap and hold stay with the system)
             onGesture?(.listen)
         case .capture(let pressType, _, _):
-            // Short press only – hold and double press stay unused
-            guard pressType == .shortPress else { return }
-            onGesture?(.photo)
+            // Short press = talk to Claude (Claude asks for a photo itself when needed).
+            // Double press = "What do you see?". Hold stays with the system.
+            if pressType == .shortPress { onGesture?(.listen) }
+            else if "\(pressType)".lowercased().contains("double") { onGesture?(.photo) }
         case .button:
             // Action button (Oakley Meta Vanguard) like double tap
             onGesture?(.listen)
