@@ -12,62 +12,61 @@ struct MemoryView: View {
 
     var body: some View {
         List {
-            Group {
+            Section {
+                Toggle("Claude remembers things about you", isOn: $enabled)
+            } footer: {
+                Text("Say \"Hey Claude, remember that my daughter's name is Mia\", or \"Forget about …\" to remove it. The list stays on this iPhone and goes to Claude at the start of each conversation.")
+            }
+
+            if enabled {
                 Section {
-                    Toggle("Claude remembers things about you", isOn: $enabled)
-                } footer: {
-                    Text("Say something like \"Hey Claude, remember that my daughter's name is Mia\" – or Claude will note on its own what is important long-term. \"Forget about …\" removes it again. The list is stored only on this iPhone and is sent to Claude at the start of every conversation.")
+                    HStack {
+                        TextField("e.g. Drinks espresso without sugar", text: $newFact)
+                            .submitLabel(.done)
+                            .onSubmit(addFact)
+                        Button("Add", action: addFact)
+                            .disabled(MemoryStore.clean(newFact).isEmpty)
+                    }
+                    Button {
+                        showImport = true
+                    } label: {
+                        Label("Import from the Claude app", systemImage: "square.and.arrow.down")
+                    }
+                } header: {
+                    Text("Add")
                 }
 
-                if enabled {
-                    Section {
-                        Button {
-                            showImport = true
-                        } label: {
-                            Label("Import from the Claude app", systemImage: "square.and.arrow.down.on.square")
-                        }
-                        HStack {
-                            TextField("Add your own, e.g. \"Drinks espresso without sugar\"", text: $newFact)
-                                .submitLabel(.done)
-                                .onSubmit(addFact)
-                            Button("Remember", action: addFact)
-                                .disabled(MemoryStore.clean(newFact).isEmpty)
+                Section {
+                    if memory.items.isEmpty {
+                        Text("Nothing remembered yet.").foregroundStyle(.secondary)
+                    }
+                    ForEach(memory.items.reversed()) { item in
+                        VStack(alignment: .leading, spacing: 2) {
+                            Text(item.text)
+                            Text(item.created, format: .dateTime.day().month().year())
+                                .font(.footnote)
+                                .foregroundStyle(.secondary)
                         }
                     }
-
-                    Section {
-                        if memory.items.isEmpty {
-                            Text("Nothing remembered yet.").foregroundStyle(Color.hudMuted)
-                        }
-                        ForEach(memory.items.reversed()) { item in
-                            VStack(alignment: .leading, spacing: 2) {
-                                Text(item.text)
-                                Text(item.created, format: .dateTime.day().month().year())
-                                    .font(.hudMono(10)).foregroundStyle(Color.hudMuted)
-                            }
-                        }
-                        .onDelete { offsets in
-                            // Display is reversed (newest on top) → convert indices back
-                            let count = memory.items.count
-                            memory.remove(at: IndexSet(offsets.map { count - 1 - $0 }))
-                        }
-                    } header: {
-                        HUDLabel("Remembered (\(memory.items.count))")
-                    } footer: {
-                        Text("Swipe left to delete.")
+                    .onDelete { offsets in
+                        // Display is reversed (newest on top) → convert indices back
+                        let count = memory.items.count
+                        memory.remove(at: IndexSet(offsets.map { count - 1 - $0 }))
                     }
+                } header: {
+                    Text("Remembered (\(memory.items.count))")
+                } footer: {
+                    Text("Swipe left to delete.")
+                }
 
-                    if !memory.items.isEmpty {
-                        Section {
-                            Button("Forget everything", role: .destructive) { confirmClear = true }
-                        }
+                if !memory.items.isEmpty {
+                    Section {
+                        Button("Forget everything", role: .destructive) { confirmClear = true }
                     }
                 }
             }
-            .hudSection()
         }
         .navigationTitle("Memory")
-        .hudList()
         .navigationBarTitleDisplayMode(.inline)
         .sheet(isPresented: $showImport) { MemoryImportView(memory: memory) }
         .confirmationDialog("Really delete all \(memory.items.count) entries?", isPresented: $confirmClear, titleVisibility: .visible) {
@@ -97,44 +96,37 @@ struct MemoryImportView: View {
         NavigationStack {
             Form {
                 Section {
-                    step(1, "Open the Claude app (or claude.ai) and send Claude this question:")
+                    StepRow(number: 1, text: "Open the Claude app (or claude.ai) and send Claude this question:")
                     Text(Self.prompt)
                         .font(.callout)
-                        .padding(10)
-                        .frame(maxWidth: .infinity, alignment: .leading)
-                        .background(Color.hudBackground.opacity(0.7), in: RoundedRectangle(cornerRadius: HUDMetrics.radius))
-                        .overlay(RoundedRectangle(cornerRadius: HUDMetrics.radius)
-                            .strokeBorder(Color.hudLineStrong, lineWidth: HUDMetrics.hairline))
+                        .foregroundStyle(.secondary)
+                        .textSelection(.enabled)
                     Button {
                         UIPasteboard.general.string = Self.prompt
                         copied = true
                     } label: {
-                        Label(copied ? "Copied ✓" : "Copy question", systemImage: "doc.on.doc")
+                        Label(copied ? "Copied" : "Copy question", systemImage: copied ? "checkmark" : "doc.on.doc")
                     }
-                    step(2, "Copy Claude's answer and paste it below.")
+                    StepRow(number: 2, text: "Copy Claude's answer and paste it below.")
                 } header: {
-                    HUDLabel("How it works")
+                    Text("How it works")
                 } footer: {
-                    Text("Even easier on the PC: the Claude desktop app is linked with RayBan Claude. Just say \"Transfer what you know about me to the glasses\" there – Claude writes it straight here.")
+                    Text("On the PC it is easier: tell the Claude desktop app \"Transfer what you know about me to the glasses\".")
                 }
-                .hudSection()
 
                 Section {
                     TextEditor(text: $text)
                         .frame(minHeight: 160)
-                        .scrollContentBackground(.hidden)
                     // PasteButton pastes without the "Allow Paste?" prompt
                     PasteButton(payloadType: String.self) { strings in
                         if let pasted = strings.first { text = pasted }
                     }
                 } header: {
-                    HUDLabel("Claude's answer")
+                    Text("Claude's answer")
                 } footer: {
-                    Text("Each line becomes an entry. Skim through and delete anything Claude shouldn't know – everything stays only on this iPhone.")
+                    Text("Each line becomes an entry. Delete anything Claude should not know. Everything stays on this iPhone.")
                 }
-                .hudSection()
             }
-            .hudList()
             .navigationTitle("From the Claude app")
             .navigationBarTitleDisplayMode(.inline)
             .toolbar {
@@ -149,13 +141,6 @@ struct MemoryImportView: View {
                     .disabled(text.trimmingCharacters(in: .whitespacesAndNewlines).isEmpty)
                 }
             }
-        }
-    }
-
-    private func step(_ number: Int, _ text: String) -> some View {
-        HStack(alignment: .top, spacing: 12) {
-            HUDStepBadge(number: number)
-            Text(text)
         }
     }
 }
