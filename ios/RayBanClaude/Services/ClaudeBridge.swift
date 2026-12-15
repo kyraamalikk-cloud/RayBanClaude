@@ -56,7 +56,7 @@ final class ClaudeBridge: NSObject, ObservableObject {
     /// Set on 401/429 – then do not reconnect endlessly, leave the message in place
     private var authFailure: String?
     private var pingTimer: Timer?
-    private let maxReconnectAttempts = 8
+    private let maxReconnectAttempts = Int.max // keep trying every 30 s; the PC session restarts
 
     /// Address currently being connected to or connected with
     private var activeHost = ""
@@ -88,6 +88,17 @@ final class ClaudeBridge: NSObject, ObservableObject {
         let remote = config.remoteHost.trimmingCharacters(in: .whitespacesAndNewlines)
         guard config.hasRemoteHost else { return [lan] }
         return onLocalNetwork ? [lan, remote] : [remote]
+    }
+
+    /// App came back to the foreground: if the link dropped (PC restarted, phone slept), reconnect at once.
+    func reconnectIfDropped() {
+        guard !isManualDisconnect, authFailure == nil, config.connectionMode.usesPC else { return }
+        guard case .failed = state else { return }
+        reconnectAttempts = 0
+        reconnectWork?.cancel()
+        reconnectWork = nil
+        hostQueue.removeAll()
+        Task { await connect() }
     }
 
     /// Network changed (Wi-Fi ↔ mobile data, Tailscale on): retry a connection that was given up.
