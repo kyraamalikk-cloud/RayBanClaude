@@ -183,6 +183,12 @@ final class SessionViewModel: ObservableObject {
 
         // Touchpad and capture button of the glasses (like Meta AI)
         rayBanManager.onGesture = { [weak self] gesture in self?.handleGlassesGesture(gesture) }
+        // Glasses on → mic open (idle); glasses off / folded → mic closed, orange dot gone
+        rayBanManager.onWornChanged = { [weak self] _ in
+            guard let self, !self.speechManager.isSpeaking, !self.speechManager.isListening,
+                  self.state != .disconnected else { return }
+            self.goIdle()
+        }
 
         cameraManager.$connectionStatus
             .sink { [weak self] status in
@@ -340,12 +346,30 @@ final class SessionViewModel: ObservableObject {
         return config.wakeWordEnabled ? .standby : .idle
     }
 
+    /// Mic held open (idle) only while the glasses are on the face and a tap should start Claude
+    private var shouldHoldMicIdle: Bool {
+        canTalk && !config.wakeWordEnabled && config.glassesGestures && config.glassesTapToTalk
+            && activeFrameSource == .rayBan && rayBanManager.glassesWorn
+    }
+
     /// Back to the resting state – with the wake word, the app listens for "Hey Claude" again.
     func goIdle() {
         guard !speechManager.isSpeaking else { return }
         if canTalk && config.wakeWordEnabled {
             speechManager.enterStandby()
+        } else if shouldHoldMicIdle {
+            // Tap-to-talk with the glasses on: keep the mic open (idle, audio dropped) so a tap
+            // also works with the iPhone locked
+            do {
+                let wasHolding = speechManager.holdingIdle
+                try speechManager.holdMicrophoneIdle()
+                if !wasHolding { rayBanManager.logGesture("Mic open, idle (glasses on) – nothing is recognized or sent until a tap") }
+            } catch {
+                rayBanManager.logGesture("Mic hold failed: \(error.localizedDescription)")
+                speechManager.releaseMicrophone()
+            }
         } else {
+            if speechManager.holdingIdle { rayBanManager.logGesture("Mic closed") }
             speechManager.releaseMicrophone() // without the wake word nobody needs the microphone
         }
         state = isProcessing ? .thinking : restingState
