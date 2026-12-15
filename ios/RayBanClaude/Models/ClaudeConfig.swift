@@ -65,6 +65,10 @@ struct ClaudeConfig: Codable, Equatable {
     /// Double tap and capture button (MWDATInputs). Off = tap-only: the inputs are never attached,
     /// so nothing has to be re-attached after every tap.
     var glassesButtons: Bool = true
+    /// Test: only Meta's own sounds. After a tap the session stays paused while the glasses listen and is
+    /// resumed when the sentence is in – pause beep = "talk", resume beep = "got it". If the glasses do not
+    /// recognize speech while paused, the app notices at the first tap and resumes at once as before.
+    var glassesPausedListen: Bool = false
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -92,7 +96,7 @@ struct ClaudeConfig: Codable, Equatable {
         case gatewayHost, remoteHost, gatewayPort, connectionMode, videoFrameInterval, videoJPEGQuality
         case speechPauseThreshold, elevenLabsVoiceId, speechLanguage, autoListen, wakeWordEnabled
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
-        case glassesGestures, glassesTapToTalk, glassesKeepCamera, glassesSpeech, glassesButtons
+        case glassesGestures, glassesTapToTalk, glassesKeepCamera, glassesSpeech, glassesButtons, glassesPausedListen
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
@@ -188,5 +192,6 @@ extension ClaudeConfig {
         glassesKeepCamera = try c.decodeIfPresent(Bool.self, forKey: .glassesKeepCamera) ?? defaults.glassesKeepCamera
         glassesSpeech = try c.decodeIfPresent(Bool.self, forKey: .glassesSpeech) ?? defaults.glassesSpeech
         glassesButtons = try c.decodeIfPresent(Bool.self, forKey: .glassesButtons) ?? defaults.glassesButtons
+        glassesPausedListen = try c.decodeIfPresent(Bool.self, forKey: .glassesPausedListen) ?? defaults.glassesPausedListen
     }
 }
