@@ -55,6 +55,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     @Published private(set) var gestureHint: String?
     /// Recent gesture diagnostics, newest first (shown in Settings)
     @Published private(set) var gestureLog: [String] = []
+    /// A capture short press waits briefly: a double press arrives as short press + double press
+    private var pendingCaptureShortPress: Task<Void, Never>?
     /// Last time any gesture event arrived from the glasses
     @Published private(set) var lastGestureAt: Date?
 
@@ -738,11 +740,20 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .paused:
             sessionPaused = true
             connectionStatus = .error(Self.pausedMessage)
+            // Beta capabilities don't survive a pause (Meta known issue) – drop them now, re-add on resume
+            logGesture("Session paused")
+            detachInputs(from: session)
         case .started:
             guard sessionPaused else { return }
             sessionPaused = false
             connectionStatus = isRunning ? .connected : .standby
-            if gesturesEnabled, inputs == nil { scheduleInputsAttach(to: session, waitForDevice: true) }
+            logGesture("Session resumed")
+            if gesturesEnabled {
+                inputsAttachTask?.cancel()
+                inputsAttachTask = nil
+                inputsRetries = 0
+                scheduleInputsAttach(to: session, waitForDevice: true)
+            }
         case .stopped:
             // Ended externally: tap and hold on the touchpad, temples closed, glasses off
             sessionEnded()
@@ -918,8 +929,18 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .capture(let pressType, _, _):
             // Short press = talk to Claude (Claude asks for a photo itself when needed).
             // Double press = "What do you see?". Hold stays with the system.
-            if pressType == .shortPress { onGesture?(.listen) }
-            else if "\(pressType)".lowercased().contains("double") { onGesture?(.photo) }
+            if pressType == .shortPress {
+                pendingCaptureShortPress?.cancel()
+                pendingCaptureShortPress = Task { @MainActor [weak self] in
+                    try? await Task.sleep(nanoseconds: 450_000_000)
+                    guard !Task.isCancelled else { return }
+                    self?.onGesture?(.listen)
+                }
+            } else if "\(pressType)".lowercased().contains("double") {
+                pendingCaptureShortPress?.cancel()
+                pendingCaptureShortPress = nil
+                onGesture?(.photo)
+            }
         case .button:
             // Action button (Oakley Meta Vanguard) like double tap
             onGesture?(.listen)
@@ -952,7 +973,23 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         }.store(in: deviceTokens)
     }
 
+    /// Last seen wear state ("donned"/"doffed"), read reflectively so it also builds on SDKs without it
+    private var lastDonState: String?
+
     private func apply(_ state: DeviceState) {
+        // Glasses put on again → inputs stop working until re-added (Meta known issue)
+        if let don = Mirror(reflecting: state).children
+            .first(where: { $0.label?.lowercased().contains("don") == true })
+            .map({ "\($0.value)".lowercased() }) {
+            if don != lastDonState {
+                let wasSet = lastDonState != nil
+                lastDonState = don
+                logGesture("Wear state: \(don)")
+                if wasSet, don.hasSuffix("donned"), !don.hasSuffix("undonned"), gesturesEnabled {
+                    reattachGestures(reason: "glasses put on")
+                }
+            }
+        }
         // Temples open again or glasses reconnected → rebuild the gesture session
         let returned = (state.hingeState == .open && hingesOpen == false)
             || (state.linkState == .connected && !hasActiveDevice)
