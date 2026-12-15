@@ -4,6 +4,7 @@ import UIKit
 import MWDATCore
 import MWDATCamera
 import MWDATInputs
+import MWDATSpeech
 
 /// Glasses gestures the app understands (translated from `MWDATInputs.InputEvent`)
 enum GlassesGesture: Equatable {
@@ -177,6 +178,67 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             gesturesEnabledChanged()
         }
     }
+    /// Double tap and capture button (MWDATInputs). Off = tap-only: the inputs are never attached – the
+    /// single tap (session pause) needs none, and nothing has to be re-attached after every tap.
+    var buttonInputsEnabled = true {
+        didSet {
+            guard buttonInputsEnabled != oldValue else { return }
+            logGesture("Buttons (double-tap/capture): \(buttonInputsEnabled ? "on" : "off – tap-only, inputs are not attached")")
+            if buttonInputsEnabled {
+                if gesturesEnabled, let session = deviceSession, session.state == .started, inputs == nil {
+                    scheduleInputsAttach(to: session, waitForDevice: false)
+                }
+            } else {
+                inputsAttachTask?.cancel()
+                inputsAttachTask = nil
+                detachInputs(from: deviceSession)
+                gestureHint = nil
+            }
+        }
+    }
+
+    // MARK: Glasses speech (MWDATSpeech, experimental)
+
+    /// Beta: after a tap the glasses themselves recognize the speech and send the text – no iPhone mic
+    var glassesSpeechEnabled = false {
+        didSet {
+            guard glassesSpeechEnabled != oldValue else { return }
+            logGesture("Glasses speech: \(glassesSpeechEnabled ? "on" : "off")")
+            if !glassesSpeechEnabled {
+                cancelGlassesListen()
+                detachSpeech(from: deviceSession)
+            }
+        }
+    }
+    /// Text so far (for the display)
+    var onGlassesSpeechPartial: ((String) -> Void)?
+    /// The finished sentence – goes the same way as a sentence from the iPhone mic
+    var onGlassesSpeechFinal: ((String) -> Void)?
+    /// Ended without a sentence (error, nothing heard) – the flow controller falls back to the iPhone mic
+    var onGlassesSpeechEnded: ((_ reason: String) -> Void)?
+    /// A sentence is currently expected from the glasses
+    private(set) var isListeningOnGlasses = false
+
+    private var speech: MWDATSpeech.Speech?
+    private let speechTokens = ListenerTokenBag()
+    /// Every attached recognizer gets a number – callbacks from old ones are ignored
+    private var speechAttachID = 0
+    /// Every listen request gets a number – timers from old ones are ignored
+    private var speechListenID = 0
+    /// removeSpeech() failed (session already paused) – remove it again before the next attach (as with inputs)
+    private var speechRemovalPending = false
+    /// The recognizer on the glasses reported `started` for this request
+    private var speechStarted = false
+    private var speechHeard = ""
+    private var speechAttachError: String?
+    private var speechMicGranted = false
+    private var speechWatchdog: Task<Void, Never>?
+    private var speechFinalTask: Task<Void, Never>?
+    /// No `final` after the last partial text for this long → take the partial text
+    private let speechFinalWait: UInt64 = 2_000_000_000        // 2 s
+    /// Longest sentence – well below the ~60 s after which the capability goes silent (Meta known issue)
+    private let speechMaxDuration: TimeInterval = 30
+    private let speechAttachRetryDelay: UInt64 = 500_000_000   // 0.5 s
 
     // MARK: SDK objects
 
@@ -352,6 +414,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     func stop() {
         isArmed = false
         cancelPendingWork()
+        cancelGlassesListen()
         teardown(status: .disconnected)
     }
 
@@ -619,6 +682,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
         // 3. Gestures – independent of the photo, which may already be waiting
         if gesturesEnabled { scheduleInputsAttach(to: session, waitForDevice: true) }
+        // A tap is already waiting for the glasses' speech recognition
+        startGlassesSpeechIfWanted(on: session)
         return session
     }
 
@@ -811,6 +876,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         inputsAttachTask?.cancel()
         inputsAttachTask = nil
         detachInputs(from: deviceSession)
+        detachSpeech(from: deviceSession)
         inputsRetries = 0
         inputsBlocked = false
         resumeTask?.cancel()
@@ -867,6 +933,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             // Beta capabilities don't survive a pause (Meta known issue) – drop them now, re-add on resume
             logGesture("Session paused (\(contextLabel))")
             detachInputs(from: session)
+            detachSpeech(from: session)
             handleDevicePause(of: session)
         case .started:
             guard sessionPaused else { return }
@@ -875,6 +942,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             resumeTask = nil
             connectionStatus = isRunning ? .connected : .standby
             logGesture("Session resumed")
+            // The tap asked for the glasses' speech recognition – it can only start now
+            startGlassesSpeechIfWanted(on: session)
             if gesturesEnabled {
                 inputsAttachTask?.cancel()
                 inputsAttachTask = nil
@@ -965,7 +1034,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Attach inputs (again) – after a short pause, when the glasses are really there and no photo
     /// is being transferred. Attached too early, they fail silently once (`deviceDisconnected`).
     private func scheduleInputsAttach(to session: DeviceSession, waitForDevice: Bool) {
-        guard gesturesEnabled, !inputsBlocked, inputsAttachTask == nil else { return }
+        // Tap-only mode: no inputs at all
+        guard gesturesEnabled, buttonInputsEnabled, !inputsBlocked, inputsAttachTask == nil else { return }
         inputsAttachTask = Task { [weak self, inputsAttachDelay, pollInterval, deviceArrivalTimeout] in
             try? await Task.sleep(nanoseconds: inputsAttachDelay)
             if waitForDevice {
@@ -980,14 +1050,14 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
             guard !Task.isCancelled, let self else { return }
             self.inputsAttachTask = nil
-            guard self.isArmed, self.gesturesEnabled, self.deviceSession === session, session.state == .started else { return }
+            guard self.isArmed, self.gesturesEnabled, self.buttonInputsEnabled, self.deviceSession === session, session.state == .started else { return }
             self.detachInputs(from: session)
             self.attachInputs(to: session)
         }
     }
 
     private func attachInputs(to session: DeviceSession) {
-        guard inputs == nil else { return }
+        guard inputs == nil, buttonInputsEnabled else { return }
         if inputsRemovalPending {
             // Leftover capability from before the pause – release it now that the session runs again
             do {
@@ -1159,6 +1229,250 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         @unknown default:
             break
         }
+    }
+
+    // MARK: - Glasses speech (MWDATSpeech, experimental)
+
+    /// Ask for the glasses' microphone permission (opens the Meta AI app once) – only after the user
+    /// switched the setting on, never on its own.
+    func requestGlassesMicrophone() async {
+        guard WearablesSupport.isConfigured else { return }
+        do {
+            var granted = try await wearables.checkPermissionStatus(.microphone) == .granted
+            if !granted { granted = try await wearables.requestPermission(.microphone) == .granted }
+            speechMicGranted = granted
+            logGesture("Glasses speech: microphone permission \(granted ? "granted" : "NOT granted – allow it in the Meta AI app")")
+        } catch {
+            logGesture("Glasses speech: microphone permission failed: \(error) – \(error.localizedDescription)")
+        }
+    }
+
+    /// Listen for one sentence with the glasses' own speech recognition. If the session is paused
+    /// (the tap) or not there yet, it starts as soon as the session reports `started`.
+    /// - Parameter noResultTimeout: no text at all within this time → `onGlassesSpeechEnded`
+    func listenOnGlasses(noResultTimeout: TimeInterval) {
+        cancelGlassesSpeechTimers()
+        speechListenID += 1
+        let id = speechListenID
+        isListeningOnGlasses = true
+        speechStarted = false
+        speechHeard = ""
+        speechAttachError = nil
+        let sessionLabel = deviceSession.map { "\($0.state)" } ?? "none"
+        logGesture("Glasses speech: requested (session \(sessionLabel))")
+        speechWatchdog = Task { [weak self, speechMaxDuration] in
+            try? await Task.sleep(nanoseconds: UInt64(noResultTimeout * 1_000_000_000))
+            guard !Task.isCancelled, let self, self.speechListenID == id, self.isListeningOnGlasses else { return }
+            if self.speechHeard.isEmpty {
+                self.endGlassesSpeech(reason: "no text within \(Int(noResultTimeout)) s (recognizer \(self.speechStarted ? "started" : "never started"))")
+                return
+            }
+            try? await Task.sleep(nanoseconds: UInt64(max(1, speechMaxDuration - noResultTimeout) * 1_000_000_000))
+            guard !Task.isCancelled, self.speechListenID == id, self.isListeningOnGlasses else { return }
+            self.logGesture("Glasses speech: \(Int(speechMaxDuration)) s limit – taking the text so far")
+            self.deliverGlassesSpeech(self.speechHeard)
+        }
+        guard let session = deviceSession else {
+            ensureGestureSession(resetRetries: true)
+            return
+        }
+        startGlassesSpeechIfWanted(on: session)
+    }
+
+    /// Stop waiting for a sentence without telling anyone (answer starts, cancel, disconnect)
+    func cancelGlassesListen() {
+        guard isListeningOnGlasses else { return }
+        isListeningOnGlasses = false
+        cancelGlassesSpeechTimers()
+        speech?.stop()
+        logGesture("Glasses speech: cancelled")
+    }
+
+    private func cancelGlassesSpeechTimers() {
+        speechWatchdog?.cancel()
+        speechWatchdog = nil
+        speechFinalTask?.cancel()
+        speechFinalTask = nil
+    }
+
+    private func startGlassesSpeechIfWanted(on session: DeviceSession) {
+        guard glassesSpeechEnabled, isListeningOnGlasses, session.state == .started else { return }
+        let id = speechListenID
+        Task { [weak self] in await self?.startGlassesSpeech(on: session, id: id) }
+    }
+
+    private func startGlassesSpeech(on session: DeviceSession, id: Int) async {
+        guard isListeningOnGlasses, speechListenID == id else { return }
+        if !speechMicGranted {
+            // Silent check only – the request (Meta AI app) happens when the setting is switched on
+            let granted = ((try? await wearables.checkPermissionStatus(.microphone) == .granted) ?? false)
+            speechMicGranted = granted
+            guard isListeningOnGlasses, speechListenID == id else { return }
+            guard granted else {
+                endGlassesSpeech(reason: "glasses microphone permission not granted – switch the setting off and on with the app open")
+                return
+            }
+        }
+        for attempt in 1...2 {
+            // Paused again in the meantime → the next `started` comes back here
+            guard deviceSession === session, session.state == .started else { return }
+            if speech == nil { attachSpeech(to: session) }
+            if let speech {
+                if speech.state == .started {
+                    speechStarted = true
+                    logGesture("Glasses speech: already listening")
+                } else {
+                    logGesture("Glasses speech: start requested (state \(speech.state), try \(attempt))")
+                    speech.start()
+                }
+                return
+            }
+            guard attempt == 1 else { break }
+            try? await Task.sleep(nanoseconds: speechAttachRetryDelay)
+            guard isListeningOnGlasses, speechListenID == id else { return }
+        }
+        endGlassesSpeech(reason: speechAttachError ?? "could not attach")
+    }
+
+    /// Attach the recognizer. Like the inputs it does not survive a session pause, so it is added
+    /// anew after every resume.
+    private func attachSpeech(to session: DeviceSession) {
+        guard speech == nil else { return }
+        if speechRemovalPending {
+            // Leftover capability from before the pause
+            do {
+                try session.removeSpeech()
+                logGesture("Glasses speech: leftover capability removed")
+            } catch {
+                logGesture("Glasses speech: leftover removeSpeech failed: \(error)")
+            }
+            speechRemovalPending = false
+        }
+        var attached: MWDATSpeech.Speech?
+        do {
+            attached = try session.addSpeech()
+        } catch {
+            logGesture("Glasses speech: attach failed: \(error) – \(error.localizedDescription)")
+            // Most likely "a capability of this kind is already active": remove it and add once more
+            do {
+                try session.removeSpeech()
+                attached = try session.addSpeech()
+            } catch {
+                speechAttachError = "attach failed: \(error)"
+                return
+            }
+        }
+        guard let attached else {
+            speechAttachError = "these glasses report no on-device speech recognition"
+            return
+        }
+        speechAttachID += 1
+        let attachID = speechAttachID
+        speech = attached
+        logGesture("Glasses speech: attached (state \(attached.state))")
+        // Subscribe before start() – these publishers don't replay anything either
+        attached.transcriptionPublisher.listen { [weak self] result in
+            let text = result.text
+            let isFinal = result.isFinal
+            Task { @MainActor [weak self] in self?.handleGlassesTranscript(text, isFinal: isFinal, attachID: attachID) }
+        }.store(in: speechTokens)
+        attached.statePublisher.listen { [weak self] state in
+            let started = state == .started
+            let stopped = state == .stopped
+            let label = "\(state)"
+            Task { @MainActor [weak self] in self?.handleGlassesSpeechState(label, started: started, stopped: stopped, attachID: attachID) }
+        }.store(in: speechTokens)
+        attached.errorPublisher.listen { [weak self] error in
+            let label = "\(error)"
+            Task { @MainActor [weak self] in self?.handleGlassesSpeechError(label, attachID: attachID) }
+        }.store(in: speechTokens)
+    }
+
+    private func detachSpeech(from session: DeviceSession?) {
+        speechTokens.clear()
+        speechAttachID += 1
+        guard speech != nil else { return }
+        speech = nil
+        speechStarted = false
+        do {
+            try session?.removeSpeech()
+            speechRemovalPending = false
+        } catch {
+            speechRemovalPending = true
+            logGesture("Glasses speech: removeSpeech failed: \(error) – will remove again before the next attach")
+        }
+    }
+
+    private func handleGlassesSpeechState(_ label: String, started: Bool, stopped: Bool, attachID: Int) {
+        guard attachID == speechAttachID else { return }
+        logGesture("Glasses speech: state \(label)")
+        if started {
+            speechStarted = true
+            if isListeningOnGlasses { logGesture("Glasses speech: started – speak now") }
+        } else if stopped {
+            // `stopped` is also the initial state – only a recognizer that was listening counts
+            guard speechStarted else { return }
+            speechStarted = false
+            guard isListeningOnGlasses else { return }
+            if speechHeard.isEmpty {
+                endGlassesSpeech(reason: "the glasses stopped the recognizer without any text")
+            } else {
+                logGesture("Glasses speech: recognizer stopped – taking the text so far")
+                deliverGlassesSpeech(speechHeard)
+            }
+        }
+    }
+
+    private func handleGlassesSpeechError(_ label: String, attachID: Int) {
+        guard attachID == speechAttachID else { return }
+        logGesture("Glasses speech: error \(label)")
+        guard isListeningOnGlasses else { return }
+        if speechHeard.isEmpty {
+            endGlassesSpeech(reason: "error \(label)")
+        } else {
+            deliverGlassesSpeech(speechHeard)
+        }
+    }
+
+    private func handleGlassesTranscript(_ text: String, isFinal: Bool, attachID: Int) {
+        guard attachID == speechAttachID, isListeningOnGlasses else { return }
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard !trimmed.isEmpty else { return }
+        speechHeard = trimmed
+        lastGestureAt = Date()
+        if isFinal {
+            deliverGlassesSpeech(trimmed)
+            return
+        }
+        logGesture("Glasses speech: partial \"\(trimmed.prefix(80))\"")
+        onGlassesSpeechPartial?(trimmed)
+        // If the glasses never mark a text as final, the last partial text counts after a pause
+        speechFinalTask?.cancel()
+        let id = speechListenID
+        speechFinalTask = Task { [weak self, speechFinalWait] in
+            try? await Task.sleep(nanoseconds: speechFinalWait)
+            guard !Task.isCancelled, let self, self.speechListenID == id, self.isListeningOnGlasses else { return }
+            self.logGesture("Glasses speech: no final text after 2 s – taking the partial text")
+            self.deliverGlassesSpeech(self.speechHeard)
+        }
+    }
+
+    private func deliverGlassesSpeech(_ text: String) {
+        guard isListeningOnGlasses else { return }
+        isListeningOnGlasses = false
+        cancelGlassesSpeechTimers()
+        speech?.stop() // stays attached; the next request starts it again
+        logGesture("Glasses speech: final \"\(text.prefix(120))\"")
+        onGlassesSpeechFinal?(text)
+    }
+
+    private func endGlassesSpeech(reason: String) {
+        guard isListeningOnGlasses else { return }
+        isListeningOnGlasses = false
+        cancelGlassesSpeechTimers()
+        speech?.stop()
+        logGesture("Glasses speech: failed – \(reason)")
+        onGlassesSpeechEnded?(reason)
     }
 
     // MARK: - Device state (name, battery, temples)

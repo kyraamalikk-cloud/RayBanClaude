@@ -153,6 +153,12 @@ final class SpeechManager: NSObject, ObservableObject {
     private var noSpeechTimer: Timer?
     private var standbyRefreshTimer: Timer?
     private var pauseThreshold: TimeInterval = 1.5
+    /// Shorter pause when the text already looks like a finished sentence (3+ words, ends with ? . !)
+    private let finishedPauseThreshold: TimeInterval = 0.6
+    /// The mic still hears a voice although no new text arrived: wait at most this much longer
+    private let maxVoiceExtension: TimeInterval = 0.8
+    /// When the text last changed (for the limit above)
+    private var lastTranscriptAt = Date()
     private var pauseHandled = false
     /// Command came via the wake word → only the part after it counts
     private var viaWakeWord = false
@@ -298,7 +304,8 @@ final class SpeechManager: NSObject, ObservableObject {
             guard format.channelCount > 0, format.sampleRate > 0 else {
                 throw SpeechError.inputNotReady
             }
-            inputNode.installTap(onBus: 0, bufferSize: 4096, format: format) { [sink] buffer, _ in
+            // 2048 frames (about 0.13 s on the glasses' 16 kHz) – fine enough to measure the silence after a sentence
+            inputNode.installTap(onBus: 0, bufferSize: 2048, format: format) { [sink] buffer, _ in
                 sink.append(buffer)
             }
             tapInstalled = true
@@ -367,6 +374,7 @@ final class SpeechManager: NSObject, ObservableObject {
             if command.isEmpty {
                 startNoSpeechTimer(wakeCommandTimeout, session: generation)
             } else {
+                lastTranscriptAt = Date()
                 resetSilenceTimer()
             }
         case .command:
@@ -374,6 +382,7 @@ final class SpeechManager: NSObject, ObservableObject {
             noSpeechTimer = nil
             transcribedText = viaWakeWord ? (WakeWord.command(in: text) ?? text) : text
             guard !transcribedText.isEmpty else { return }
+            lastTranscriptAt = Date()
             resetSilenceTimer()
             if isFinal { handlePause() }
         case nil:
@@ -414,15 +423,53 @@ final class SpeechManager: NSObject, ObservableObject {
         }
     }
 
+    /// End of speech: the pause from the slider – or about 0.6 s when the text looks finished. The
+    /// loudness of the mic (measured in the recording tap) counts too: the pause runs from the last
+    /// voiced buffer, not from the last text (the text lags behind the voice), and while a voice is
+    /// still heard the sentence is not cut off.
     private func resetSilenceTimer() {
+        let threshold = Self.looksFinished(transcribedText) ? min(finishedPauseThreshold, pauseThreshold) : pauseThreshold
+        let activity = sink.voiceActivity()
+        // Only trust the loudness once it has reacted to this voice; otherwise count from the text as before
+        let wait = activity.heardVoice ? max(0.25, threshold - activity.sinceVoice) : threshold
+        scheduleSilenceCheck(after: wait, threshold: threshold)
+    }
+
+    private func scheduleSilenceCheck(after delay: TimeInterval, threshold: TimeInterval) {
         silenceTimer?.invalidate()
         let session = generation
-        silenceTimer = Timer.scheduledTimer(withTimeInterval: pauseThreshold, repeats: false) { [weak self] _ in
+        silenceTimer = Timer.scheduledTimer(withTimeInterval: delay, repeats: false) { [weak self] _ in
             Task { @MainActor in
                 guard let self, self.generation == session else { return }
-                self.handlePause()
+                let activity = self.sink.voiceActivity()
+                let remaining = threshold - activity.sinceVoice
+                let overdue = Date().timeIntervalSince(self.lastTranscriptAt) > threshold + self.maxVoiceExtension
+                if activity.heardVoice, remaining > 0.05, !overdue {
+                    // Still talking (the text is late) – look again when the pause would be over
+                    self.scheduleSilenceCheck(after: remaining, threshold: threshold)
+                } else {
+                    self.handlePause()
+                }
             }
         }
+    }
+
+    /// Words a sentence does not end on – after one of these the speaker is most likely not done
+    private static let openEndWords: Set<String> = [
+        "and", "or", "but", "the", "a", "an", "to", "of", "in", "on", "at", "for", "with", "from", "is", "are", "my", "your", "that", "this", "because", "so", "if",
+        "und", "oder", "aber", "der", "die", "das", "ein", "eine", "zu", "von", "mit", "für", "weil", "dass", "wenn",
+        "y", "o", "pero", "el", "la", "los", "las", "un", "una", "de", "en", "con", "para", "porque", "que", "si",
+    ]
+
+    /// "What is the weather in Agra?" → finished. "What is the" or "Call" → not yet.
+    static func looksFinished(_ text: String) -> Bool {
+        let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
+        guard let last = trimmed.last, "?.!".contains(last) else { return false }
+        let words = trimmed.lowercased()
+            .components(separatedBy: CharacterSet.letters.union(.decimalDigits).inverted)
+            .filter { !$0.isEmpty }
+        guard words.count >= 3, let lastWord = words.last else { return false }
+        return !openEndWords.contains(lastWord)
     }
 
     /// Pause or final result – passed on only ONCE per utterance (used to be doubled at times).
@@ -520,13 +567,28 @@ extension SpeechManager: AVSpeechSynthesizerDelegate {
 
 /// Passes the audio buffers of the continuous recording on to the currently active recognition.
 /// Called from the audio thread – hence a lock instead of the main actor.
+///
+/// While a recognition runs it also measures the loudness (RMS) of every buffer, so the end of a
+/// sentence is found from real silence. Idle (no request) nothing is measured – buffers are dropped at once.
 final class RecognitionSink: @unchecked Sendable {
     private let lock = NSLock()
     private var request: SFSpeechAudioBufferRecognitionRequest?
+    /// Uptime of the last buffer with a voice in it
+    private var lastVoiceAt: TimeInterval = 0
+    /// Slowly following background level – a voice is clearly above it
+    private var noiseFloor: Float = 0.002
+    /// The loudness has reacted to a voice in this recognition (only then it is trusted)
+    private var heardVoice = false
+
+    /// Below this level nothing counts as a voice, however quiet the room
+    private static let minVoiceRMS: Float = 0.01
+    private static let voiceOverNoise: Float = 3
 
     func set(_ request: SFSpeechAudioBufferRecognitionRequest?) {
         lock.lock()
         self.request = request
+        heardVoice = false
+        lastVoiceAt = ProcessInfo.processInfo.systemUptime
         lock.unlock()
     }
 
@@ -534,7 +596,51 @@ final class RecognitionSink: @unchecked Sendable {
         lock.lock()
         let current = request
         lock.unlock()
-        current?.append(buffer)
+        guard let current else { return }
+        current.append(buffer)
+        let level = Self.rms(buffer)
+        lock.lock()
+        if level > max(Self.minVoiceRMS, noiseFloor * Self.voiceOverNoise) {
+            lastVoiceAt = ProcessInfo.processInfo.systemUptime
+            heardVoice = true
+            // Constant loud surroundings (street, car) must not count as a voice forever
+            noiseFloor = noiseFloor * 0.99 + level * 0.01
+        } else {
+            noiseFloor = noiseFloor * 0.9 + level * 0.1
+        }
+        lock.unlock()
+    }
+
+    /// Seconds since the last voiced buffer, and whether a voice was measured at all in this recognition
+    func voiceActivity() -> (sinceVoice: TimeInterval, heardVoice: Bool) {
+        lock.lock()
+        defer { lock.unlock() }
+        return (max(0, ProcessInfo.processInfo.systemUptime - lastVoiceAt), heardVoice)
+    }
+
+    /// Loudness of the first channel, 0…1 (every second sample is enough)
+    private static func rms(_ buffer: AVAudioPCMBuffer) -> Float {
+        let frames = Int(buffer.frameLength)
+        guard frames > 1 else { return 0 }
+        var sum: Float = 0
+        var count: Float = 0
+        if let channels = buffer.floatChannelData {
+            let samples = channels[0]
+            for i in stride(from: 0, to: frames, by: 2) {
+                sum += samples[i] * samples[i]
+                count += 1
+            }
+        } else if let channels = buffer.int16ChannelData {
+            let samples = channels[0]
+            for i in stride(from: 0, to: frames, by: 2) {
+                let value = Float(samples[i]) / 32768
+                sum += value * value
+                count += 1
+            }
+        } else {
+            return 0
+        }
+        return (sum / count).squareRoot()
     }
 }
 
