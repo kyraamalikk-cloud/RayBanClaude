@@ -146,6 +146,8 @@ final class SessionViewModel: ObservableObject {
         phoneActions.memory = config.memoryEnabled ? memory : nil
         cameraManager.configure(frameInterval: config.videoFrameInterval, jpegQuality: config.videoJPEGQuality)
         rayBanManager.configure(frameInterval: config.videoFrameInterval, jpegQuality: config.videoJPEGQuality)
+        rayBanManager.tapToTalk = config.glassesTapToTalk
+        rayBanManager.keepCameraForGestures = config.glassesKeepCamera
         rayBanManager.gesturesEnabled = config.glassesGestures
     }
 
@@ -413,6 +415,30 @@ final class SessionViewModel: ObservableObject {
     func handleIncomingURL(_ url: URL) {
         if let pairing = PairingRequest(url: url) {
             pendingPairing = pairing
+            return
+        }
+        // Fallback without glasses gestures: iPhone Action Button / Shortcuts / Back Tap open
+        // `raybanclaude://listen` (talk) or `raybanclaude://photo` ("What do you see?")
+        if url.scheme?.lowercased() == "raybanclaude", let action = url.host?.lowercased(),
+           action == "listen" || action == "talk" || action == "photo" {
+            rayBanManager.logGesture("URL action: \(action)")
+            Task { @MainActor [weak self] in
+                // Cold start: give connection and audio a moment
+                try? await Task.sleep(nanoseconds: 700_000_000)
+                guard let self else { return }
+                guard self.canTalk else {
+                    self.notice = "Not connected – pair with the PC or set up \"No PC\""
+                    return
+                }
+                self.speechManager.stopSpeaking()
+                if action == "photo" {
+                    if self.activeFrameSource == .rayBan { self.rayBanManager.prepareCapture() }
+                    await self.sendText(Self.gesturePhotoQuestion)
+                } else {
+                    AudioServicesPlaySystemSound(1113)
+                    self.startListening(noSpeechTimeout: self.gestureListenTimeout)
+                }
+            }
             return
         }
         guard URLComponents(url: url, resolvingAgainstBaseURL: false)?.queryItems?
