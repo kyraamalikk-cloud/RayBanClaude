@@ -218,6 +218,25 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     var onGlassesSpeechEnded: ((_ reason: String) -> Void)?
     /// A sentence is currently expected from the glasses
     private(set) var isListeningOnGlasses = false
+    /// Test: stay paused while the glasses listen and resume when the sentence is in, so only Meta's own
+    /// two beeps are heard (pause = "talk", resume = "got it"). Meta's docs say a paused session delivers
+    /// nothing, so this may not work – then the first tap shows it and the app resumes at once as before.
+    var pausedListenTest = false {
+        didSet {
+            guard pausedListenTest != oldValue else { return }
+            pausedListenFailed = false
+            logGesture("Glasses speech: listen while paused (test) \(pausedListenTest ? "on" : "off")")
+        }
+    }
+    /// The session is deliberately left paused for the sentence that is being spoken
+    private var holdingPause = false
+    /// Tried once and the glasses did not listen while paused – not tried again until the switch changes
+    private var pausedListenFailed = false
+    /// The resume beep of the glasses was the "got it" signal for the sentence just delivered
+    private var resumeBeepWasGotIt = false
+    private var pausedListenCheck: Task<Void, Never>?
+    /// The recognizer must report `started` this soon on a paused session, otherwise resume as usual
+    private let pausedListenStartTimeout: UInt64 = 1_200_000_000 // 1.2 s
 
     private var speech: MWDATSpeech.Speech?
     private let speechTokens = ListenerTokenBag()
@@ -877,6 +896,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         inputsAttachTask = nil
         detachInputs(from: deviceSession)
         detachSpeech(from: deviceSession)
+        holdingPause = false
+        pausedListenCheck?.cancel()
+        pausedListenCheck = nil
         inputsRetries = 0
         inputsBlocked = false
         resumeTask?.cancel()
@@ -942,6 +964,14 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             resumeTask = nil
             connectionStatus = isRunning ? .connected : .standby
             logGesture("Session resumed")
+            if holdingPause {
+                // Resumed by the glasses themselves (second tap) while they listened paused – the recognizer
+                // is gone with the resume; start it again the normal way
+                holdingPause = false
+                pausedListenCheck?.cancel()
+                pausedListenCheck = nil
+                detachSpeech(from: session)
+            }
             // The tap asked for the glasses' speech recognition – it can only start now
             startGlassesSpeechIfWanted(on: session)
             if gesturesEnabled {
@@ -971,7 +1001,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         if tapToTalk, worn, settled, now.timeIntervalSince(lastTapTalkAt) > 1.5 {
             lastTapTalkAt = now
             lastGestureAt = now
-            logGesture("Tap (pause) → listen")
+            // Test "Meta beeps only": do not resume now – the glasses listen while paused
+            holdingPause = pausedListenTest && glassesSpeechEnabled && !pausedListenFailed
+            logGesture(holdingPause ? "Tap (pause) → listen while paused (test)" : "Tap (pause) → listen")
             onGesture?(.listen)
         } else if tapToTalk {
             logGesture("Pause not taken as tap (worn \(worn), settled \(settled))")
@@ -980,22 +1012,80 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         recentResumes.removeAll { now.timeIntervalSince($0) > 60 }
         guard worn, recentResumes.count < 6 else {
             logGesture("No auto-resume (worn \(worn), \(recentResumes.count) resumes in the last minute)")
+            holdingPause = false
             return
         }
         recentResumes.append(now)
+        if holdingPause {
+            // Nobody listening on the glasses after all (iPhone mic, not started in time) → resume as usual
+            pausedListenCheck?.cancel()
+            pausedListenCheck = Task { [weak self, pausedListenStartTimeout] in
+                try? await Task.sleep(nanoseconds: pausedListenStartTimeout)
+                guard !Task.isCancelled, let self, self.holdingPause, self.deviceSession === session else { return }
+                if !self.isListeningOnGlasses {
+                    // Nobody asked the glasses to listen (not connected, iPhone mic) – says nothing about the test
+                    self.giveUpPausedListen(on: session, reason: "no glasses listen was requested", failed: false)
+                } else if !self.speechStarted {
+                    self.giveUpPausedListen(on: session, reason: "recognizer did not start while paused")
+                }
+            }
+            return
+        }
+        requestResume(of: session)
+    }
+
+    /// Ask the glasses to resume – at once: the pause is already confirmed when its state arrives here
+    /// (it used to wait 0.4 s first). If the first request is lost, the second follows quickly.
+    private func requestResume(of session: DeviceSession) {
         resumeTask?.cancel()
         resumeTask = Task { [weak self] in
-            // The device must have confirmed the pause before resume() counts
-            try? await Task.sleep(nanoseconds: 400_000_000)
-            for attempt in 1...3 {
+            for attempt in 1...4 {
                 guard !Task.isCancelled, let self, self.deviceSession === session, session.state == .paused else { return }
-                self.logGesture("Resume requested (\(attempt)/3)")
+                self.logGesture("Resume requested (\(attempt)/4)")
                 session.resume()
-                try? await Task.sleep(nanoseconds: 1_500_000_000)
+                // Short first wait, then as before
+                try? await Task.sleep(nanoseconds: attempt == 1 ? 350_000_000 : 1_500_000_000)
             }
             guard !Task.isCancelled, let self, self.deviceSession === session, session.state == .paused else { return }
-            self.logGesture("Still paused after 3 resume requests – tap the touchpad once")
+            self.logGesture("Still paused after 4 resume requests – tap the touchpad once")
         }
+    }
+
+    /// Test "Meta beeps only" did not work on these glasses: resume now and listen the normal way
+    private func giveUpPausedListen(on session: DeviceSession, reason: String, failed: Bool = true) {
+        guard holdingPause else { return }
+        holdingPause = false
+        pausedListenCheck?.cancel()
+        pausedListenCheck = nil
+        if failed {
+            pausedListenFailed = true
+            logGesture("Glasses speech: listen while paused does NOT work (\(reason)) – resuming, normal way from now on")
+        } else {
+            logGesture("Glasses speech: not listening while paused (\(reason)) – resuming")
+        }
+        detachSpeech(from: session)
+        requestResume(of: session)
+    }
+
+    /// The sentence is in (or listening ended) while the session was held paused → resume now; the
+    /// glasses' resume beep is the "got it" signal.
+    private func endHeldPause(gotIt: Bool) {
+        guard holdingPause else { return }
+        holdingPause = false
+        pausedListenCheck?.cancel()
+        pausedListenCheck = nil
+        resumeBeepWasGotIt = gotIt
+        guard let session = deviceSession else { return }
+        // The recognizer does not survive the resume either – drop it, the next tap attaches a new one
+        detachSpeech(from: session)
+        requestResume(of: session)
+    }
+
+    /// True once after a sentence whose "got it" was the glasses' resume beep (then no app tone)
+    func takeResumeBeepAsGotIt() -> Bool {
+        let was = resumeBeepWasGotIt
+        resumeBeepWasGotIt = false
+        return was
     }
 
     private func sessionEnded() {
@@ -1286,6 +1376,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         cancelGlassesSpeechTimers()
         speech?.stop()
         logGesture("Glasses speech: cancelled")
+        endHeldPause(gotIt: false)
     }
 
     private func cancelGlassesSpeechTimers() {
@@ -1296,7 +1387,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     private func startGlassesSpeechIfWanted(on session: DeviceSession) {
-        guard glassesSpeechEnabled, isListeningOnGlasses, session.state == .started else { return }
+        guard glassesSpeechEnabled, isListeningOnGlasses,
+              session.state == .started || (holdingPause && session.state == .paused) else { return }
         let id = speechListenID
         Task { [weak self] in await self?.startGlassesSpeech(on: session, id: id) }
     }
@@ -1315,7 +1407,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         }
         for attempt in 1...2 {
             // Paused again in the meantime → the next `started` comes back here
-            guard deviceSession === session, session.state == .started else { return }
+            guard deviceSession === session,
+                  session.state == .started || (holdingPause && session.state == .paused) else { return }
             if speech == nil { attachSpeech(to: session) }
             if let speech {
                 if speech.state == .started {
@@ -1327,9 +1420,14 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 }
                 return
             }
-            guard attempt == 1 else { break }
+            guard attempt == 1, !holdingPause else { break }
             try? await Task.sleep(nanoseconds: speechAttachRetryDelay)
             guard isListeningOnGlasses, speechListenID == id else { return }
+        }
+        if holdingPause {
+            // Test: no recognizer on a paused session → resume; the `started` that follows attaches it normally
+            giveUpPausedListen(on: session, reason: speechAttachError ?? "could not attach")
+            return
         }
         endGlassesSpeech(reason: speechAttachError ?? "could not attach")
     }
@@ -1463,6 +1561,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         cancelGlassesSpeechTimers()
         speech?.stop() // stays attached; the next request starts it again
         logGesture("Glasses speech: final \"\(text.prefix(120))\"")
+        endHeldPause(gotIt: true)
         onGlassesSpeechFinal?(text)
     }
 
@@ -1472,6 +1571,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         cancelGlassesSpeechTimers()
         speech?.stop()
         logGesture("Glasses speech: failed – \(reason)")
+        endHeldPause(gotIt: false)
         onGlassesSpeechEnded?(reason)
     }
 
