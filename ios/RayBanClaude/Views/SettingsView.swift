@@ -337,6 +337,7 @@ struct SettingsView: View {
                 }
                 Toggle("Tap while Claude speaks = stop", isOn: $viewModel.config.tapStopsAnswer)
                 Toggle("Stay awake while Claude thinks", isOn: $viewModel.config.thinkingKeepAlive)
+                Toggle("Battery saver: free glasses audio when idle", isOn: $viewModel.config.releaseGlassesAudio)
                 Toggle("Use buttons (double-tap/capture)", isOn: $viewModel.config.glassesButtons)
                 Toggle("Test: keep glasses camera on", isOn: $viewModel.config.glassesKeepCamera)
                 Button("Reconnect gestures") { rayBanManager.reattachGestures(reason: "button") }
