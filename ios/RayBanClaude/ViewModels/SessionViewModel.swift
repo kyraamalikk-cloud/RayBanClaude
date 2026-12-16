@@ -304,7 +304,8 @@ final class SessionViewModel: ObservableObject {
     private func setupBridgeCallbacks() {
         bridge.onConnected = { [weak self] in
             guard let self else { return }
-            try? AudioSessionManager.shared.configureForVoiceChat()
+            // Battery saver: no call mode just for being connected – speaking/listening switch it on when needed
+            if !self.config.releaseGlassesAudio { try? AudioSessionManager.shared.configureForVoiceChat() }
             self.syncMemory() // Claude on the PC gets the memory list with the first message
             if !self.activeSource.isRunning { self.startActiveFrameSource() }
             // Reconnected in the middle of a question → do not end the listening
@@ -480,11 +481,32 @@ final class SessionViewModel: ObservableObject {
             if speechManager.holdingIdle { rayBanManager.logGesture("Mic closed") }
             speechManager.releaseMicrophone() // without the wake word nobody needs the microphone
         }
+        scheduleGlassesAudioRelease()
         if isProcessing {
             state = .thinking
         } else {
             // Paired with a PC, but no link and no direct route: show it (a tap reconnects)
             state = route == .none && config.connectionMode == .channel ? .disconnected : restingState
+        }
+    }
+
+    private var audioReleaseTask: Task<Void, Never>?
+
+    /// Battery saver: 4 s after the last activity, end the audio session so the glasses leave Bluetooth
+    /// call mode (HFP). Speaking, listening and the camera switch it on again by themselves
+    /// (configureForVoiceChat). Skipped while the mic is held, the wake word listens, Claude thinks
+    /// (keep-awake sound) or an answer plays.
+    private func scheduleGlassesAudioRelease() {
+        audioReleaseTask?.cancel()
+        guard config.releaseGlassesAudio else { return }
+        audioReleaseTask = Task { @MainActor [weak self] in
+            try? await Task.sleep(nanoseconds: 4_000_000_000)
+            guard let self, !Task.isCancelled, self.config.releaseGlassesAudio,
+                  !self.speechManager.isSpeaking, !self.speechManager.isListening, !self.speechManager.holdingIdle,
+                  !self.isProcessing, !self.rayBanManager.isRunning, !self.rayBanManager.isListeningOnGlasses,
+                  self.state != .listening, self.state != .speaking, self.state != .thinking else { return }
+            AudioSessionManager.shared.deactivate()
+            self.rayBanManager.logGesture("Glasses audio released (battery saver)")
         }
     }
 
