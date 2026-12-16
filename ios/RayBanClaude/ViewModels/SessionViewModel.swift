@@ -169,6 +169,8 @@ final class SessionViewModel: ObservableObject {
         rayBanManager.keepCameraForGestures = config.glassesKeepCamera
         rayBanManager.buttonInputsEnabled = config.glassesButtons
         rayBanManager.glassesSpeechEnabled = config.glassesSpeech
+        rayBanManager.audioWithCamera = !config.releaseGlassesAudio
+        rayBanManager.closeSessionWhenNotWorn = config.closeSessionWhenNotWorn
         // The glasses need about a second of silence before they call a text final; the rest of the
         // pause slider is waited on top (he pauses to think – no early cut-off)
         rayBanManager.speechPauseTolerance = max(0.7, config.speechPauseThreshold - 1.0)
@@ -302,8 +304,14 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func setupBridgeCallbacks() {
+        // Diagnostics go to the PC over this connection – only while it is up anyway
+        DiagLog.shared.sender = { [weak self] lines in
+            guard let self else { return false }
+            return await self.bridge.sendDiag(lines)
+        }
         bridge.onConnected = { [weak self] in
             guard let self else { return }
+            DiagLog.shared.flushSoon()
             // Battery saver: no call mode just for being connected – speaking/listening switch it on when needed
             if !self.config.releaseGlassesAudio { try? AudioSessionManager.shared.configureForVoiceChat() }
             self.syncMemory() // Claude on the PC gets the memory list with the first message
@@ -449,6 +457,22 @@ final class SessionViewModel: ObservableObject {
         let charging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
         let tag = batteryTag
         rayBanManager.logGesture("Battery: glasses \(glasses)% · iPhone \(phone)%\(charging ? " (charging)" : "") · \(tag)")
+        // Full snapshot for the PC diagnostics
+        let appState: String
+        switch UIApplication.shared.applicationState {
+        case .active: appState = "foreground"
+        case .inactive: appState = "inactive"
+        case .background: appState = "background"
+        @unknown default: appState = "?"
+        }
+        let thermal = ["nominal", "fair", "serious", "critical"]
+        let heat = ProcessInfo.processInfo.thermalState.rawValue
+        DiagLog.shared.log("SNAPSHOT build \(Self.buildNumber) · \(rayBanManager.diagState) · \(AudioSessionManager.shared.stateSummary)"
+            + " · mic held \(speechManager.holdingIdle) · mic listening \(speechManager.isListening) · speaking \(speechManager.isSpeaking)"
+            + " · socket \(isConnected ? "up" : "down") · state \(state) · processing \(isProcessing)"
+            + " · app \(appState) · thermal \(heat < thermal.count ? thermal[heat] : "?")"
+            + " · low power \(ProcessInfo.processInfo.isLowPowerModeEnabled)")
+        DiagLog.shared.flushSoon()
         guard let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let file = folder.appendingPathComponent("battery_log.csv")
         let line = "\(ISO8601DateFormatter().string(from: Date())),\(glasses),\(phone),\(charging ? 1 : 0),\(tag)\n"
@@ -505,8 +529,14 @@ final class SessionViewModel: ObservableObject {
                   !self.speechManager.isSpeaking, !self.speechManager.isListening, !self.speechManager.holdingIdle,
                   !self.isProcessing, !self.rayBanManager.isRunning, !self.rayBanManager.isListeningOnGlasses,
                   self.state != .listening, self.state != .speaking, self.state != .thinking else { return }
-            AudioSessionManager.shared.deactivate()
-            self.rayBanManager.logGesture("Glasses audio released (battery saver)")
+            // Also give the speech recognizer of the glasses back (it stayed attached after every question)
+            self.rayBanManager.releaseIdleSpeech()
+            guard !AudioSessionManager.shared.released else { return } // nothing was switched on since
+            if AudioSessionManager.shared.deactivate() {
+                self.rayBanManager.logGesture("Glasses audio released (battery saver)")
+            } else {
+                self.rayBanManager.logGesture("Glasses audio NOT released – iOS refused (audio still running)")
+            }
         }
     }
 
@@ -796,6 +826,16 @@ final class SessionViewModel: ObservableObject {
     }
 
     private func handleUserSpeech(_ text: String) async {
+        // "Hey Meta, …" was for Meta AI, not for Claude (the glasses pause the session for it, which looks
+        // like a tap): drop it – no tone, nothing sent.
+        let lowered = text.lowercased()
+        if ["hey meta", "hey, meta", "ok meta", "okay meta"].contains(where: { lowered.hasPrefix($0) }) {
+            rayBanManager.logGesture("Heard \"Hey Meta\" – left to Meta AI, not sent to Claude")
+            rayBanManager.yieldToMeta()
+            currentTranscription = ""
+            goIdle()
+            return
+        }
         // "Got it" tone: the question is in, Claude is working on it (like Meta AI). Not when the glasses'
         // own resume beep already said so (test "Meta beeps only") – one signal is enough.
         if !rayBanManager.takeResumeBeepAsGotIt() { AudioServicesPlaySystemSound(1114) }
@@ -843,8 +883,12 @@ final class SessionViewModel: ObservableObject {
         processingRoute = currentRoute
         errorMessage = nil
         if config.thinkingKeepAlive, !config.wakeWordEnabled, !shouldHoldMicIdle {
-            // No mic open (glasses speech): without sound iOS puts the app to sleep before the answer is here
-            if !speechManager.startThinkingKeepAlive() {
+            // No mic open (glasses speech): iOS would put the app to sleep before the answer is here
+            if config.releaseGlassesAudio {
+                // Battery saver: plain background time (about 30 s) – no sound, the glasses stay out of
+                // call mode while Claude thinks. Only if that runs out, the silent sound takes over.
+                beginThinkingBackgroundTime()
+            } else if !speechManager.startThinkingKeepAlive() {
                 rayBanManager.logGesture("Keep-awake sound refused by iOS – a slow answer may only be spoken after the next tap")
             }
         }
@@ -1037,6 +1081,8 @@ final class SessionViewModel: ObservableObject {
     private func speak(_ text: String, audioPath: String?, audioData: Data? = nil) {
         speechManager.stopListening()
         rayBanManager.cancelGlassesListen()
+        rayBanManager.stopCameraForSpeech()
+        audioReleaseTask?.cancel()
         state = .speaking
         speakingNote = false
         if let audioData {
@@ -1056,7 +1102,30 @@ final class SessionViewModel: ObservableObject {
         watchdog = nil
         isProcessing = false
         speechManager.stopThinkingKeepAlive()
+        endThinkingBackgroundTime()
         if state == .thinking { state = restingState }
+    }
+
+    private var thinkingBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+
+    private func beginThinkingBackgroundTime() {
+        endThinkingBackgroundTime()
+        thinkingBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "claude-thinking") { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // Background time is over and Claude still thinks: now the silent sound keeps the app awake
+                if self.isProcessing, self.speechManager.startThinkingKeepAlive() {
+                    self.rayBanManager.logGesture("Long answer – keep-awake sound on until it arrives")
+                }
+                self.endThinkingBackgroundTime()
+            }
+        }
+    }
+
+    private func endThinkingBackgroundTime() {
+        guard thinkingBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(thinkingBackgroundTask)
+        thinkingBackgroundTask = .invalid
     }
 
     /// Say a problem aloud (short, local voice) – with the glasses on, a message on the screen is silence.
