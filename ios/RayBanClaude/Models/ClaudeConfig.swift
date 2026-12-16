@@ -74,6 +74,9 @@ struct ClaudeConfig: Codable, Equatable {
     /// While Claude thinks, the app plays silence so that iOS does not put it to sleep (locked iPhone,
     /// no mic open) before the answer arrives
     var thinkingKeepAlive: Bool = true
+    /// Battery saver: switch the glasses out of Bluetooth call mode (HFP) when nothing is said or played.
+    /// Before (15 Dec) the app held call mode from the first connect on – like a 3-hour phone call for the glasses.
+    var releaseGlassesAudio: Bool = true
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -102,7 +105,7 @@ struct ClaudeConfig: Codable, Equatable {
         case speechPauseThreshold, elevenLabsVoiceId, speechLanguage, autoListen, wakeWordEnabled
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
         case glassesGestures, glassesTapToTalk, glassesKeepCamera, glassesSpeech, glassesButtons, glassesPausedListen
-        case tapStopsAnswer, thinkingKeepAlive
+        case tapStopsAnswer, thinkingKeepAlive, releaseGlassesAudio
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
@@ -201,5 +204,6 @@ extension ClaudeConfig {
         glassesPausedListen = try c.decodeIfPresent(Bool.self, forKey: .glassesPausedListen) ?? defaults.glassesPausedListen
         tapStopsAnswer = try c.decodeIfPresent(Bool.self, forKey: .tapStopsAnswer) ?? defaults.tapStopsAnswer
         thinkingKeepAlive = try c.decodeIfPresent(Bool.self, forKey: .thinkingKeepAlive) ?? defaults.thinkingKeepAlive
+        releaseGlassesAudio = try c.decodeIfPresent(Bool.self, forKey: .releaseGlassesAudio) ?? defaults.releaseGlassesAudio
     }
 }
