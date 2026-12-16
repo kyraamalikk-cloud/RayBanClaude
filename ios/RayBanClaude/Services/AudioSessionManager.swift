@@ -12,21 +12,50 @@ final class AudioSessionManager {
 
     private let options: AVAudioSession.CategoryOptions = [.defaultToSpeaker, .allowBluetoothHFP, .allowBluetoothA2DP]
 
+    /// Battery saver ended the session (glasses out of Bluetooth call mode) – nothing may switch it on
+    /// again by itself (route change, end of a phone call); only speaking, listening or the camera do.
+    private(set) var released = false
+
     private init() {
         setupNotifications()
     }
 
     /// Voice chat with Bluetooth microphone (glasses). Idempotent: changes nothing if already suitable.
-    func configureForVoiceChat() throws {
+    func configureForVoiceChat(caller: String = #function, file: String = #fileID) throws {
         let session = AVAudioSession.sharedInstance()
+        let wasOn = switchedOn && !released
         let alreadyConfigured = session.category == .playAndRecord
             && session.mode == .voiceChat
             && session.categoryOptions.isSuperset(of: options)
         if !alreadyConfigured {
             try session.setCategory(.playAndRecord, mode: .voiceChat, options: options)
         }
-        try session.setActive(true)
+        do {
+            try session.setActive(true)
+        } catch {
+            DiagLog.shared.log("Audio session ON failed (\(file) \(caller)): \(error)")
+            throw error
+        }
+        released = false
+        switchedOn = true
         routeToBluetoothMicIfAvailable()
+        if !wasOn { DiagLog.shared.log("Audio session ON (\(file) \(caller)) · route \(routeSummary)") }
+    }
+
+    private var switchedOn = false
+
+    /// For the diagnostics: category, mode, and where sound goes in and out
+    var routeSummary: String {
+        let session = AVAudioSession.sharedInstance()
+        let ins = session.currentRoute.inputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+        let outs = session.currentRoute.outputs.map { "\($0.portType.rawValue):\($0.portName)" }.joined(separator: ",")
+        return "in[\(ins)] out[\(outs)]"
+    }
+
+    var stateSummary: String {
+        let session = AVAudioSession.sharedInstance()
+        let on = switchedOn && !released
+        return "audio \(on ? "ON" : "off") \(session.category.rawValue)/\(session.mode.rawValue) \(routeSummary)"
     }
 
     /// Order for microphone and speaker: Ray-Ban Meta → other Bluetooth headset → iPhone.
@@ -82,8 +111,19 @@ final class AudioSessionManager {
         return Self.isBluetooth(input) ? input.portName : "iPhone"
     }
 
-    func deactivate() {
-        try? AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+    /// - Returns: false if iOS refused (audio still running) – then the glasses stay in call mode
+    @discardableResult
+    func deactivate(caller: String = #function, file: String = #fileID) -> Bool {
+        do {
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            released = true
+            DiagLog.shared.log("Audio session OFF (\(file) \(caller))")
+            return true
+        } catch {
+            print("[Audio] Deactivate failed: \(error)")
+            DiagLog.shared.log("Audio session OFF failed (\(file) \(caller)): \(error)")
+            return false
+        }
     }
 
     private func setupNotifications() {
@@ -100,8 +140,9 @@ final class AudioSessionManager {
     @objc private func handleRouteChange(notification: Notification) {
         guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
+        DiagLog.shared.log("Audio route change (reason \(raw)) · \(routeSummary)")
         // Glasses (back) or route changed externally → take the glasses back
-        if reason == .newDeviceAvailable || reason == .override || reason == .routeConfigurationChange {
+        if !released, reason == .newDeviceAvailable || reason == .override || reason == .routeConfigurationChange {
             routeToBluetoothMicIfAvailable()
         }
     }
@@ -115,7 +156,8 @@ final class AudioSessionManager {
         case .ended:
             let optionsRaw = notification.userInfo?[AVAudioSessionInterruptionOptionKey] as? UInt ?? 0
             if AVAudioSession.InterruptionOptions(rawValue: optionsRaw).contains(.shouldResume) {
-                try? configureForVoiceChat()
+                // After a phone call: back into call mode only if the app was using audio before
+                if !released { try? configureForVoiceChat() }
                 NotificationCenter.default.post(name: .audioInterruptionEnded, object: nil)
             }
         @unknown default:

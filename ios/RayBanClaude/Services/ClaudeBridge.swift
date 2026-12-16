@@ -73,7 +73,7 @@ final class ClaudeBridge: NSObject, ObservableObject {
     /// Replies already handed to the app – a reply that the PC sends again is not spoken twice
     private var seenReplyIds: [String] = []
     /// What this app understands – the PC only sends unconfirmed replies again to apps that confirm them
-    static let appCaps = ["reply_ack", "interim"]
+    static let appCaps = ["reply_ack", "interim", "diag"]
 
     /// Address currently being connected to or connected with
     private var activeHost = ""
@@ -518,6 +518,18 @@ final class ClaudeBridge: NSObject, ObservableObject {
         guard state == .connected, config.connectionMode == .channel else { return }
         // "caps" tells the PC what this app understands (older servers ignore the field)
         try await sendJSON(["type": "memory_sync", "items": enabled ? items : [], "enabled": enabled, "caps": Self.appCaps])
+    }
+
+    /// Diagnostics for the PC (log lines). Only over a connection that is up, and only to a PC that files them.
+    /// - Returns: false if nothing was sent (the caller keeps the lines)
+    func sendDiag(_ lines: [String]) async -> Bool {
+        guard state == .connected, config.connectionMode == .channel, serverCaps.contains("diag") else { return false }
+        do {
+            try await sendJSON(["type": "diag", "lines": lines])
+            return true
+        } catch {
+            return false
+        }
     }
 
     private static let localTimeFormat: DateFormatter = {

@@ -68,6 +68,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     func logGesture(_ line: String) {
         print("[Glasses] \(line)")
+        DiagLog.shared.log(line)
         gestureLog.insert("\(Self.logTimeFormat.string(from: Date()))  \(line)", at: 0)
         if gestureLog.count > 150 { gestureLog.removeLast(gestureLog.count - 150) }
     }
@@ -76,6 +77,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     @Published private(set) var gestureEventCount = 0
     /// Single tap pauses the session (system gesture) → resume at once and treat it as "listen"
     var tapToTalk = true
+    /// Switch the glasses to call audio (HFP) before the camera stream starts. Off with the battery saver.
+    var audioWithCamera = true
     /// Test: keep the camera stream running while gestures are on (Meta's sample only uses inputs next to a running camera)
     var keepCameraForGestures = false {
         didSet {
@@ -331,7 +334,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private let hfpSettleDelay: UInt64 = 2_000_000_000       // 2 s according to the Meta docs
     private let photoTimeout: UInt64 = 12_000_000_000         // 12 s
     /// How long the camera stays on after a photo (for quick follow-up questions), then it switches off
-    private let cameraKeepAlive: UInt64 = 15_000_000_000      // 15 s
+    private let cameraKeepAlive: UInt64 = 6_000_000_000       // 6 s (was 15 s: the stream is the biggest load on the glasses)
     /// Wait at most this long for a running stream
     private let streamReadyTimeout: TimeInterval = 15
     /// Camera restart on the running session – then fall back: rebuild the session
@@ -471,6 +474,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// demand and switches it off again after a short grace period.
     func capturePhoto() async -> Data? {
         guard isArmed else { return nil }
+        capturesInProgress += 1
+        defer { capturesInProgress -= 1 }
         if !isRunning {
             guard await bringUpCamera() else {
                 scheduleIdleStop()
@@ -754,14 +759,20 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             return
         }
         camera = cam
+        cameraOnSince = Date()
+        logGesture("Camera ON (stream starting)")
         sessionHadCamera = true
         subscribe(to: cam)
 
-        // 4. Set up audio over the glasses (HFP) BEFORE starting the stream and let it settle briefly the first time
-        try? AudioSessionManager.shared.configureForVoiceChat()
-        if !audioSettled {
-            try? await Task.sleep(nanoseconds: hfpSettleDelay)
-            audioSettled = true
+        // 4. Set up audio over the glasses (HFP) BEFORE starting the stream and let it settle briefly the first time.
+        //    Battery saver: a photo needs no audio – no call mode, no 2 s wait. The stream is stopped before the
+        //    answer is spoken (stopCameraForSpeech), so the audio route never changes under a running stream.
+        if audioWithCamera {
+            try? AudioSessionManager.shared.configureForVoiceChat()
+            if !audioSettled {
+                try? await Task.sleep(nanoseconds: hfpSettleDelay)
+                audioSettled = true
+            }
         }
         guard !Task.isCancelled, camera === cam else { return }
         cam.stream.start()
@@ -855,6 +866,27 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     /// Release camera and session immediately (e.g. before iOS suspends the app), but stay ready.
     /// Back in the foreground, `restoreGestureSession()` brings the gestures back.
+    /// Battery saver: the answer is about to be spoken – stop the stream first (the photo is taken long ago),
+    /// so that switching the glasses to audio does not happen under a running stream.
+    func stopCameraForSpeech() {
+        guard !audioWithCamera, camera != nil, photoWaiter == nil, capturesInProgress == 0, keepsSession,
+              !(keepCameraForGestures && gesturesEnabled) else { return }
+        idleStopTask?.cancel()
+        idleStopTask = nil
+        startTask?.cancel()
+        startTask = nil
+        stopCamera(status: restingStatus)
+        logGesture("Camera stopped before speaking")
+    }
+
+    /// Battery saver: nothing is listening – give the speech recognizer of the glasses back (it stayed
+    /// attached after every question). The next tap attaches it again anyway (a pause removes it).
+    func releaseIdleSpeech() {
+        guard speech != nil, !isListeningOnGlasses, !sessionPaused, !holdingPause else { return }
+        detachSpeech(from: deviceSession)
+        logGesture("Glasses speech: released while idle")
+    }
+
     func releaseCamera() {
         isSuspended = true
         cancelPendingWork()
@@ -865,6 +897,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Rebuild the gesture session (e.g. when the app comes to the foreground)
     func restoreGestureSession() {
         isSuspended = false
+        // Opening the app always brings the session back, also if it was closed for "not worn"
+        parkTask?.cancel()
+        parkTask = nil
+        parkedNotWorn = false
         ensureGestureSession(resetRetries: true)
     }
 
@@ -895,6 +931,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     /// Release only the camera – the session (and with it the gestures) stays open
     private func stopCamera(status: FrameSourceStatus) {
+        if camera != nil {
+            let seconds = cameraOnSince.map { Date().timeIntervalSince($0) } ?? 0
+            logGesture("Camera OFF after \(String(format: "%.1f", seconds)) s (now \(status))")
+            cameraOnSince = nil
+        }
         inputsAfterStream = false
         resolvePhoto(nil)
         streamTokens.clear()
@@ -933,7 +974,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Set up the session for gestures if none is running (idempotent)
     private func ensureGestureSession(resetRetries: Bool = false) {
         if resetRetries { sessionFailures = 0 }
-        guard isArmed, !isSuspended, gesturesEnabled, deviceSession == nil, sessionTask == nil, startTask == nil else { return }
+        guard isArmed, !isSuspended, !parkedNotWorn, gesturesEnabled, deviceSession == nil, sessionTask == nil, startTask == nil else { return }
         Task { [weak self] in
             guard let self else { return }
             guard await self.startedSession() != nil else {
@@ -1020,6 +1061,21 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         let now = Date()
         let worn = !(lastDonState?.hasSuffix("doffed") ?? false)
         let settled = now.timeIntervalSince(sessionStartedAt) > 3 && now.timeIntervalSince(lastDonChangeAt) > 3
+        // No fights with Meta AI. The state does not say why the glasses paused, so these are guesses:
+        if now < metaQuietUntil {
+            logGesture("Pause while yielding to Meta AI – left alone (no resume, no listening)")
+            holdingPause = false
+            return
+        }
+        if glassesSpeechEnabled, let last = lastAutoResumeAt, now.timeIntervalSince(last) < yieldWindow, speechHeard.isEmpty {
+            // Paused again right after our own resume and nothing was said: Meta AI took the glasses
+            // ("Hey Meta", capture button) or he tapped again to cancel. Either way: back off.
+            lastAutoResumeAt = nil
+            holdingPause = false
+            logGesture(String(format: "Pause %.1f s after our resume, nothing said – guess: Meta AI or cancel tap. Backing off: no resume, no listening (the next tap resumes)", now.timeIntervalSince(last)))
+            onGesture?(.cancel)
+            return
+        }
         if tapToTalk, worn, settled, now.timeIntervalSince(lastTapTalkAt) > 1.5 {
             lastTapTalkAt = now
             lastGestureAt = now
@@ -1053,6 +1109,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
             return
         }
+        lastAutoResumeAt = now
         requestResume(of: session)
     }
 
@@ -1061,15 +1118,16 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private func requestResume(of session: DeviceSession) {
         resumeTask?.cancel()
         resumeTask = Task { [weak self] in
-            for attempt in 1...4 {
+            // Two requests only (was four): glasses that stay paused are in use by something else
+            for attempt in 1...2 {
                 guard !Task.isCancelled, let self, self.deviceSession === session, session.state == .paused else { return }
-                self.logGesture("Resume requested (\(attempt)/4)")
+                self.logGesture("Resume requested (\(attempt)/2)")
                 session.resume()
-                // Short first wait, then as before
                 try? await Task.sleep(nanoseconds: attempt == 1 ? 350_000_000 : 1_500_000_000)
             }
             guard !Task.isCancelled, let self, self.deviceSession === session, session.state == .paused else { return }
-            self.logGesture("Still paused after 4 resume requests – tap the touchpad once")
+            self.logGesture("Still paused after 2 resume requests – guess: Meta AI is using the glasses. Not asking again; tap the touchpad once")
+            self.cancelGlassesListen()
         }
     }
 
@@ -1309,6 +1367,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private func handle(inputEvent event: InputEvent) {
         lastGestureAt = Date()
         gestureEventCount += 1
+        UserDefaults.standard.set(true, forKey: "rb.inputEventSeen") // the buttons do send something on these glasses
         logGesture("Event #\(gestureEventCount): \(event) · source \(event.source)")
         switch event {
         case .select:
@@ -1516,6 +1575,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         guard speech != nil else { return }
         speech = nil
         speechStarted = false
+        logGesture("Glasses speech: detached")
         do {
             try session?.removeSpeech()
             speechRemovalPending = false
@@ -1677,6 +1737,85 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         glassesWorn = worn
         logGesture(worn ? "Glasses worn" : "Glasses not worn")
         onWornChanged?(worn)
+        updateParking()
+    }
+
+    // MARK: Session closed while the glasses are not worn (battery)
+
+    /// Glasses taken off (temples still open, e.g. on the table): close the session after a short wait and
+    /// open it again when they are put on. Nobody can tap glasses that are not on the head.
+    var closeSessionWhenNotWorn = true {
+        didSet {
+            guard closeSessionWhenNotWorn != oldValue, !closeSessionWhenNotWorn else { return }
+            parkTask?.cancel()
+            parkTask = nil
+            if parkedNotWorn {
+                parkedNotWorn = false
+                ensureGestureSession(resetRetries: true)
+            }
+        }
+    }
+    private var parkedNotWorn = false
+    private var cameraOnSince: Date?
+    /// When the app last resumed the session by itself after a tap
+    private var lastAutoResumeAt: Date?
+    /// A second pause this soon after our own resume, with nothing said, is not a new question
+    private let yieldWindow: TimeInterval = 6
+    /// Until then pauses are left alone (Meta AI is using the glasses)
+    private var metaQuietUntil: Date = .distantPast
+
+    /// He spoke to Meta AI ("Hey Meta …"): stop listening and leave the glasses alone for a while –
+    /// no resume, no listening, no camera from this app.
+    func yieldToMeta(seconds: TimeInterval = 30) {
+        metaQuietUntil = Date().addingTimeInterval(seconds)
+        logGesture("Yield to Meta AI for \(Int(seconds)) s – pauses are not resumed, nothing listens")
+        cancelGlassesListen()
+        resumeTask?.cancel()
+        resumeTask = nil
+        if capturesInProgress == 0, camera != nil, !(keepCameraForGestures && gesturesEnabled) {
+            idleStopTask?.cancel()
+            idleStopTask = nil
+            stopCamera(status: restingStatus)
+        }
+    }
+
+    /// One line for the diagnostics snapshot
+    var diagState: String {
+        let session = deviceSession.map { "\($0.state)" } ?? "none"
+        return "session \(session)\(sessionPaused ? " (paused)" : "")\(parkedNotWorn ? " (closed: not worn)" : "")"
+            + " · worn \(glassesWorn) · wear \(lastDonState ?? "?") · hinges \(hingesOpen.map { $0 ? "open" : "closed" } ?? "?")"
+            + " · camera \(camera != nil ? "ON" : "off") · speech \(speech != nil ? "attached" : "no")"
+            + " · inputs \(inputs != nil ? "attached" : "no") · listening \(isListeningOnGlasses)"
+    }
+    /// Photos being taken right now (camera start, exposure wait, retries) – the stream must stay on
+    private var capturesInProgress = 0
+    private var parkTask: Task<Void, Never>?
+    private let parkDelay: UInt64 = 30_000_000_000 // 30 s – taking them off for a moment changes nothing
+
+    private func updateParking() {
+        parkTask?.cancel()
+        parkTask = nil
+        if glassesWorn {
+            guard parkedNotWorn else { return }
+            parkedNotWorn = false
+            logGesture("Glasses worn again – session opens (was closed while not worn)")
+            ensureGestureSession(resetRetries: true)
+            return
+        }
+        // Only for a clear "taken off" from the wear sensor – a lost link or closed temples end the session themselves
+        guard closeSessionWhenNotWorn, gesturesEnabled, deviceSession != nil,
+              lastDonState?.hasSuffix("doffed") == true else { return }
+        parkTask = Task { [weak self, parkDelay] in
+            try? await Task.sleep(nanoseconds: parkDelay)
+            guard !Task.isCancelled, let self else { return }
+            self.parkTask = nil
+            guard self.closeSessionWhenNotWorn, !self.glassesWorn, self.deviceSession != nil, self.camera == nil,
+                  self.startTask == nil, self.capturesInProgress == 0, self.photoWaiter == nil, !self.isListeningOnGlasses else { return }
+            self.parkedNotWorn = true
+            self.logGesture("Glasses not worn for 30 s – session closed (battery). Opens when worn or when the app is opened")
+            self.cancelPendingWork()
+            self.teardown(status: self.isArmed ? .standby : .disconnected)
+        }
     }
 
     private func apply(_ state: DeviceState) {
