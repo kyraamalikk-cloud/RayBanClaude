@@ -64,7 +64,7 @@ struct ClaudeConfig: Codable, Equatable {
     var glassesSpeech: Bool = true
     /// Double tap and capture button (MWDATInputs). Off = tap-only: the inputs are never attached,
     /// so nothing has to be re-attached after every tap.
-    var glassesButtons: Bool = true
+    var glassesButtons: Bool = false
     /// Test: only Meta's own sounds. After a tap the session stays paused while the glasses listen and is
     /// resumed when the sentence is in – pause beep = "talk", resume beep = "got it". If the glasses do not
     /// recognize speech while paused, the app notices at the first tap and resumes at once as before.
@@ -77,6 +77,8 @@ struct ClaudeConfig: Codable, Equatable {
     /// Battery saver: switch the glasses out of Bluetooth call mode (HFP) when nothing is said or played.
     /// Before (15 Dec) the app held call mode from the first connect on – like a 3-hour phone call for the glasses.
     var releaseGlassesAudio: Bool = true
+    /// Close the glasses session 30 s after they are taken off; open it again when they are put on
+    var closeSessionWhenNotWorn: Bool = true
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -105,7 +107,7 @@ struct ClaudeConfig: Codable, Equatable {
         case speechPauseThreshold, elevenLabsVoiceId, speechLanguage, autoListen, wakeWordEnabled
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
         case glassesGestures, glassesTapToTalk, glassesKeepCamera, glassesSpeech, glassesButtons, glassesPausedListen
-        case tapStopsAnswer, thinkingKeepAlive, releaseGlassesAudio
+        case tapStopsAnswer, thinkingKeepAlive, releaseGlassesAudio, closeSessionWhenNotWorn
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
@@ -171,6 +173,15 @@ struct ClaudeConfig: Codable, Equatable {
         config.channelToken = KeychainStore.get(.channelToken)
         config.elevenLabsAPIKey = KeychainStore.get(.elevenLabsAPIKey)
         config.anthropicAPIKey = KeychainStore.get(.anthropicAPIKey)
+        // Once (16 Dec): the buttons never sent an event, and attached inputs may take the capture button
+        // away from Meta AI – switch them off unless an event was ever seen. The camera test mode goes off too.
+        let migrated = "rb.migrated.v81b"
+        if !UserDefaults.standard.bool(forKey: migrated) {
+            UserDefaults.standard.set(true, forKey: migrated)
+            if !UserDefaults.standard.bool(forKey: "rb.inputEventSeen") { config.glassesButtons = false }
+            config.glassesKeepCamera = false
+            config.save()
+        }
         return config
     }
 }
@@ -205,5 +216,6 @@ extension ClaudeConfig {
         tapStopsAnswer = try c.decodeIfPresent(Bool.self, forKey: .tapStopsAnswer) ?? defaults.tapStopsAnswer
         thinkingKeepAlive = try c.decodeIfPresent(Bool.self, forKey: .thinkingKeepAlive) ?? defaults.thinkingKeepAlive
         releaseGlassesAudio = try c.decodeIfPresent(Bool.self, forKey: .releaseGlassesAudio) ?? defaults.releaseGlassesAudio
+        closeSessionWhenNotWorn = try c.decodeIfPresent(Bool.self, forKey: .closeSessionWhenNotWorn) ?? defaults.closeSessionWhenNotWorn
     }
 }
