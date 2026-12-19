@@ -24,8 +24,29 @@ enum Route: Equatable {
     case none
 }
 
+/// Where a trigger that works with no glasses session came from (v8.3)
+enum TriggerSource: String {
+    /// Touchpad tap, delivered by iOS as the play / play-pause media key
+    case mediaTap = "media tap"
+    /// Double tap, delivered as the next-track media key
+    case mediaNext = "media next"
+    /// "Ask Claude" App Intent: Siri, Action Button, Shortcuts
+    case siri
+    /// raybanclaude://listen or raybanclaude://photo
+    case url
+}
+
+enum TriggerOutcome: Equatable {
+    case started
+    case ignored(String)
+    case failed(String)
+}
+
 @MainActor
 final class SessionViewModel: ObservableObject {
+    /// The one flow controller of the app – the App Intent ("Ask Claude") reaches it through this
+    private(set) static weak var current: SessionViewModel?
+
     @Published private(set) var state: SessionState = .disconnected
     @Published private(set) var transcript: [TranscriptMessage] = []
     @Published private(set) var currentTranscription: String = ""
@@ -41,6 +62,13 @@ final class SessionViewModel: ObservableObject {
             config.save()
             if config.wakeWordEnabled != oldValue.wakeWordEnabled, state == .idle || state == .standby { goIdle() }
             if config.memoryEnabled != oldValue.memoryEnabled { syncMemory() }
+            if config.idleConnection != oldValue.idleConnection {
+                // "Off until tap" closes the wake-word / idle microphone; the other choices open it again
+                if state == .idle || state == .standby { goIdle() }
+            }
+            if config.mediaTapTrigger != oldValue.mediaTapTrigger || config.idleConnection != oldValue.idleConnection {
+                restMediaTrigger(reason: "settings")
+            }
             if config.glassesSpeech != oldValue.glassesSpeech {
                 // Switched on by the user (app open): ask for the glasses' microphone once via the Meta AI app
                 if config.glassesSpeech { Task { await rayBanManager.requestGlassesMicrophone() } }
@@ -109,12 +137,18 @@ final class SessionViewModel: ObservableObject {
     private var lastBatteryLogAt: Date = .distantPast
     /// Question for the capture button – `VisionIntent` recognizes from it that a photo is needed
     static let gesturePhotoQuestion = "What do you see?"
+    /// v8.3: a trigger from outside is opening the glasses session right now (a second one is ignored)
+    private var triggerInFlight = false
+    /// When the current trigger arrived – for the "speak now" timing line
+    private var triggerBeganAt: Date?
 
     init(config: ClaudeConfig = ClaudeConfig.load()) {
         self.config = config
         self.bridge = ClaudeBridge(config: config)
+        Self.current = self
         applyConfig()
         setupBindings()
+        setupMediaTrigger()
         setupBridgeCallbacks()
         setupSpeechCallbacks()
         setupPhoneActions()
@@ -163,7 +197,7 @@ final class SessionViewModel: ObservableObject {
         speechManager.setLanguage(config.speechLanguage)
         speechManager.setPauseThreshold(config.speechPauseThreshold)
         speechManager.configureElevenLabs(apiKey: config.elevenLabsAPIKey, voiceId: config.elevenLabsVoiceId)
-        speechManager.wakeWordEnabled = config.wakeWordEnabled
+        speechManager.wakeWordEnabled = wakeWordActive
         phoneActions.memory = config.memoryEnabled ? memory : nil
         cameraManager.configure(frameInterval: config.videoFrameInterval, jpegQuality: config.videoJPEGQuality)
         rayBanManager.configure(frameInterval: config.videoFrameInterval, jpegQuality: config.videoJPEGQuality)
@@ -182,6 +216,191 @@ final class SessionViewModel: ObservableObject {
         rayBanManager.speechPauseTolerance = max(0.7, config.speechPauseThreshold - 1.0)
         rayBanManager.pausedListenTest = config.glassesPausedListen
         rayBanManager.gesturesEnabled = config.glassesGestures
+        // v8.3: the touchpad tap as a media key (works with no glasses session)
+        let trigger = MediaTapTrigger.shared
+        trigger.nextIsPhoto = config.mediaNextPhoto
+        trigger.ignoreAutoPlay = config.ignoreAutoPlayAfterDon
+        trigger.isEnabled = config.mediaTapTrigger && !DemoMode.isActive
+    }
+
+    // MARK: - Off until tap (v8.3)
+
+    /// "Off until tap": while idle there is no glasses session and no audio session. Claude starts on a
+    /// trigger from outside (tap as media key, Siri / Action Button, the mic button).
+    private var idleOff: Bool {
+        config.idleConnection == .offUntilTrigger && activeFrameSource == .rayBan
+    }
+
+    /// The wake word needs an open microphone (call mode on the glasses) all day – not with "Off until tap"
+    private var wakeWordActive: Bool { config.wakeWordEnabled && !idleOff }
+
+    private var appStateLabel: String {
+        switch UIApplication.shared.applicationState {
+        case .active: return "foreground"
+        case .inactive: return "inactive"
+        case .background: return "background"
+        @unknown default: return "?"
+        }
+    }
+
+    private func setupMediaTrigger() {
+        let trigger = MediaTapTrigger.shared
+        trigger.log = { [weak self] line in
+            if let self { self.rayBanManager.logGesture(line) } else { DiagLog.shared.log(line) }
+        }
+        trigger.isSpeaking = { [weak self] in self?.speechManager.isSpeaking ?? false }
+        trigger.busyReason = { [weak self] in self?.triggerBusyReason }
+        trigger.callActive = { [weak self] in self?.rayBanManager.phoneCallActive ?? false }
+        trigger.lastWearChange = { [weak self] in self?.rayBanManager.lastWearChangeAt ?? .distantPast }
+        trigger.mayClaim = { [weak self] in
+            guard let self else { return false }
+            // Never under an open glasses session: Meta advises against changing the audio session then
+            return self.idleOff && self.config.mediaTapTrigger && !DemoMode.isActive && !self.rayBanManager.hasOpenSession
+        }
+        trigger.onStopAnswer = { [weak self] in self?.stopAnswerFromTrigger() }
+        trigger.onStart = { [weak self] _ in
+            Task { await self?.triggerFromOutside(source: .mediaTap) }
+        }
+        trigger.onPhoto = { [weak self] in
+            Task { await self?.triggerFromOutside(source: .mediaNext, photo: true) }
+        }
+        // The session was stopped after the answer: the tap is a media key again – take it
+        rayBanManager.onSessionClosedIdle = { [weak self] in self?.restMediaTrigger(reason: "session closed") }
+        // "Speak now": the glasses beep by themselves on a session tap, but not on a media key tap
+        rayBanManager.onGlassesSpeechStarted = { [weak self] in
+            guard let self, let began = self.triggerBeganAt else { return }
+            self.triggerBeganAt = nil
+            self.rayBanManager.logGesture("TRIGGER listen \(Int(Date().timeIntervalSince(began) * 1000)) ms – the glasses listen, speak now")
+            AudioServicesPlaySystemSound(1113)
+        }
+    }
+
+    /// Why a trigger cannot start a new question right now (nil = idle)
+    private var triggerBusyReason: String? {
+        if triggerInFlight { return "starting" }
+        if state == .listening || rayBanManager.isListeningOnGlasses || speechManager.listenMode == .command { return "listening" }
+        if isProcessing || connectingForQuestion || state == .thinking { return "thinking" }
+        return nil
+    }
+
+    private func stopAnswerFromTrigger() {
+        rayBanManager.logGesture("Answer stopped (trigger)")
+        speechManager.stopSpeaking()
+        rayBanManager.cancelGlassesListen()
+        speakingNote = false
+        goIdle()
+    }
+
+    /// The app is at rest: show "paused" and take Now Playing (again), so the next tap arrives as "play".
+    /// Never while other audio plays – the tap stays with the music then.
+    private func restMediaTrigger(reason: String) {
+        guard config.mediaTapTrigger else { return }
+        let trigger = MediaTapTrigger.shared
+        guard triggerBusyReason == nil, !speechManager.isSpeaking else { return }
+        guard idleOff else {
+            if trigger.showsPlaying { trigger.setPlaying(false) }
+            return
+        }
+        // Not under an open glasses session (Meta: do not change the audio session then). The session is
+        // stopped about 10 s after the answer and calls here again (`onSessionClosedIdle`).
+        guard !rayBanManager.hasOpenSession else { return }
+        // The claim sets "paused" itself, also when it cannot be taken
+        trigger.claim(reason: reason)
+    }
+
+    /// One entry point for every trigger that works with no glasses session: the tap as a media key, Siri /
+    /// Action Button ("Ask Claude"), the URL scheme. Opens the glasses session, waits until it is started
+    /// (about 8 s at most), attaches the glasses' speech recognition and listens – or takes a photo and asks.
+    @discardableResult
+    func triggerFromOutside(source: TriggerSource, photo: Bool = false) async -> TriggerOutcome {
+        let began = Date()
+        let name = "TRIGGER \(source.rawValue)"
+        rayBanManager.logGesture("\(name) – \(photo ? "photo + question" : "listen") · app \(appStateLabel) · state \(state) · session \(rayBanManager.sessionLabel) · socket \(isConnected ? "up" : "down")")
+        func ignored(_ reason: String) -> TriggerOutcome {
+            rayBanManager.logGesture("\(name) ignored – \(reason)")
+            return .ignored(reason)
+        }
+        guard !DemoMode.isActive else { return ignored("demo mode") }
+        // Double trigger (tap + Siri, two taps): the first one runs, the second does nothing
+        if triggerInFlight { return ignored("a trigger is already starting") }
+        if speechManager.isSpeaking {
+            stopAnswerFromTrigger()
+            return ignored("Claude was speaking – answer stopped")
+        }
+        if let busy = triggerBusyReason { return ignored("busy (\(busy))") }
+        if rayBanManager.phoneCallActive {
+            MediaTapTrigger.shared.setPlaying(false)
+            return ignored("phone call")
+        }
+        // No link to the PC is no reason to give up: iOS put the app to sleep and the link died with it.
+        // Reconnect while the session opens; the question waits for the link (handleUserSpeech).
+        guard canTalk || bridge.canReconnect else {
+            notice = "Not connected – pair with the PC or set up \"No PC\""
+            MediaTapTrigger.shared.setPlaying(false)
+            rayBanManager.logGesture("\(name) failed – not paired with a PC and no API key")
+            return .failed("not connected")
+        }
+        if config.connectionMode == .channel, bridge.canReconnect {
+            if !isConnected { rayBanManager.logGesture("PC link is down – reconnecting while the glasses session opens") }
+            Task { _ = await bridge.ensureConnected() }
+        }
+        // "Playing" before the session and any audio start: a background app may only start audio from there
+        if config.mediaTapTrigger { MediaTapTrigger.shared.setPlaying(true) }
+        // The glasses take priority when they are paired. Right after a background launch the registration
+        // may not be known yet – wait a moment for it.
+        if activeFrameSource != .rayBan, WearablesSupport.isConfigured {
+            let deadline = Date().addingTimeInterval(2)
+            while !rayBanManager.isRegistered, Date() < deadline {
+                try? await Task.sleep(nanoseconds: 100_000_000)
+            }
+            if rayBanManager.isRegistered { activeFrameSource = .rayBan }
+        }
+        // (A second trigger may have started while this one waited)
+        if triggerInFlight { return ignored("a trigger is already starting") }
+        guard activeFrameSource == .rayBan else {
+            // No glasses: the iPhone microphone (only works with the app open – iOS blocks it in the background)
+            rayBanManager.logGesture("\(name) – no glasses paired, iPhone microphone")
+            if photo {
+                await sendText(Self.gesturePhotoQuestion)
+            } else {
+                AudioServicesPlaySystemSound(1113)
+                startListening(noSpeechTimeout: gestureListenTimeout)
+            }
+            return .started
+        }
+        triggerInFlight = true
+        let opened = await rayBanManager.openForTrigger(source: source.rawValue)
+        triggerInFlight = false
+        rayBanManager.logGesture("TRIGGER open \(opened.ms) ms · \(opened.ok ? "session started" : "FAILED – \(opened.reason ?? "?")") · \(source.rawValue)")
+        guard opened.ok else {
+            let reason = opened.reason ?? "glasses session did not start"
+            errorMessage = reason
+            // Say it: with the glasses on, a message on the screen is silence. Goes to the glasses if they
+            // still play sound, otherwise to the iPhone speaker. Now Playing goes back to "paused" when the
+            // note is spoken (goIdle → audio release).
+            if !speechManager.isSpeaking, state != .listening {
+                speak("I can't reach the glasses. Please try again.", audioPath: nil)
+                speakingNote = true
+            } else {
+                MediaTapTrigger.shared.setPlaying(false)
+            }
+            return .failed(reason)
+        }
+        logBattery(onlyIfDue: true)
+        UIImpactFeedbackGenerator(style: .medium).impactOccurred()
+        if photo {
+            speechManager.stopSpeaking()
+            rayBanManager.prepareCapture() // wake the camera before the question goes out
+            await sendText(Self.gesturePhotoQuestion)
+        } else if usesGlassesSpeech {
+            triggerBeganAt = began
+            startGlassesListening(followUp: false)
+        } else {
+            // Glasses speech is off: the iPhone microphone through the glasses (call mode)
+            AudioServicesPlaySystemSound(1113)
+            startListening(noSpeechTimeout: gestureListenTimeout)
+        }
+        return .started
     }
 
     private func setupBindings() {
@@ -219,7 +438,7 @@ final class SessionViewModel: ObservableObject {
         // Idle policy: the glasses session is only parked while nothing is going on here
         rayBanManager.isAppBusy = { [weak self] in
             guard let self else { return false }
-            return self.isProcessing || self.connectingForQuestion || self.speechManager.isSpeaking
+            return self.isProcessing || self.connectingForQuestion || self.speechManager.isSpeaking || self.triggerInFlight
                 || self.speechManager.listenMode == .command
                 || self.state == .listening || self.state == .thinking || self.state == .speaking
         }
@@ -231,7 +450,9 @@ final class SessionViewModel: ObservableObject {
             .sink { [weak self] _ in self?.scheduleGlassesAudioRelease() }
             .store(in: &cancellables)
         // Glasses on → mic open (idle); glasses off / folded → mic closed, orange dot gone
-        rayBanManager.onWornChanged = { [weak self] _ in
+        rayBanManager.onWornChanged = { [weak self] worn in
+            // Put on again: the tap is wanted again – take Now Playing back (not while music plays)
+            if worn { self?.restMediaTrigger(reason: "glasses worn") }
             guard let self, !self.speechManager.isSpeaking, !self.speechManager.isListening,
                   !self.rayBanManager.isListeningOnGlasses, self.state != .disconnected else { return }
             self.goIdle()
@@ -333,7 +554,7 @@ final class SessionViewModel: ObservableObject {
             guard let self else { return }
             DiagLog.shared.flushSoon()
             // Battery saver: no call mode just for being connected – speaking/listening switch it on when needed
-            if !self.config.releaseGlassesAudio { try? AudioSessionManager.shared.configureForVoiceChat() }
+            if !self.config.releaseGlassesAudio, !self.idleOff { try? AudioSessionManager.shared.configureForVoiceChat() }
             self.syncMemory() // Claude on the PC gets the memory list with the first message
             if !self.activeSource.isRunning { self.startActiveFrameSource() }
             // Reconnected in the middle of a question → do not end the listening
@@ -435,12 +656,12 @@ final class SessionViewModel: ObservableObject {
     /// Resting state without active recording: with wake word "Say Hey Claude", otherwise "Ready"
     private var restingState: SessionState {
         guard canTalk else { return .disconnected }
-        return config.wakeWordEnabled ? .standby : .idle
+        return wakeWordActive ? .standby : .idle
     }
 
     /// Glasses speech (beta) is on and the glasses are the source: the glasses recognize the speech themselves
     private var usesGlassesSpeech: Bool {
-        config.glassesSpeech && config.glassesGestures && activeFrameSource == .rayBan
+        config.glassesSpeech && (config.glassesGestures || idleOff) && activeFrameSource == .rayBan
     }
 
     /// Mic held open (idle) only while the glasses are on the face and a tap should start Claude.
@@ -448,11 +669,13 @@ final class SessionViewModel: ObservableObject {
     private var shouldHoldMicIdle: Bool {
         canTalk && !config.wakeWordEnabled && config.glassesGestures && config.glassesTapToTalk
             && !config.glassesSpeech && activeFrameSource == .rayBan && rayBanManager.glassesWorn
+            && !idleOff // off until tap: no open microphone (call mode) while idle
     }
 
     /// What is running right now – tag for the battery log
     private var batteryTag: String {
         if speechManager.holdingIdle { return "mic held" }
+        if idleOff { return rayBanManager.hasOpenSession ? "off until trigger (session open)" : "off until trigger" }
         if config.wakeWordEnabled && canTalk { return "wake word" }
         if usesGlassesSpeech && rayBanManager.glassesWorn { return "glasses speech" }
         return "idle"
@@ -471,12 +694,16 @@ final class SessionViewModel: ObservableObject {
     private func logBattery(onlyIfDue: Bool = false) {
         if onlyIfDue, Date().timeIntervalSince(lastBatteryLogAt) < batteryLogInterval { return }
         lastBatteryLogAt = Date()
-        let glasses = rayBanManager.currentBatteryLevel().map { "\($0)" } ?? "?"
+        // Off until tap with no session open: the log must never reach for the glasses – last pushed value only
+        let glassesStale = idleOff && !rayBanManager.hasOpenSession
+        let glasses = glassesStale
+            ? (rayBanManager.lastKnownBatteryLevel.map { "~\($0)" } ?? "?")
+            : (rayBanManager.currentBatteryLevel().map { "\($0)" } ?? "?")
         let level = UIDevice.current.batteryLevel
         let phone = level < 0 ? "?" : "\(Int((level * 100).rounded()))"
         let charging = UIDevice.current.batteryState == .charging || UIDevice.current.batteryState == .full
         let tag = batteryTag
-        rayBanManager.logGesture("Battery: glasses \(glasses)% · iPhone \(phone)%\(charging ? " (charging)" : "") · \(tag)")
+        rayBanManager.logGesture("Battery: glasses \(glasses)%\(glassesStale ? " (last known, not asked)" : "") · iPhone \(phone)%\(charging ? " (charging)" : "") · \(tag)")
         // Full snapshot for the PC diagnostics
         let appState: String
         switch UIApplication.shared.applicationState {
@@ -495,7 +722,7 @@ final class SessionViewModel: ObservableObject {
         DiagLog.shared.flushSoon()
         guard let folder = FileManager.default.urls(for: .documentDirectory, in: .userDomainMask).first else { return }
         let file = folder.appendingPathComponent("battery_log.csv")
-        let line = "\(ISO8601DateFormatter().string(from: Date())),\(glasses),\(phone),\(charging ? 1 : 0),\(tag)\n"
+        let line = "\(ISO8601DateFormatter().string(from: Date())),\(glassesStale ? "" : glasses),\(phone),\(charging ? 1 : 0),\(tag)\n"
         if let handle = try? FileHandle(forWritingTo: file) {
             defer { try? handle.close() }
             _ = try? handle.seekToEnd()
@@ -508,7 +735,7 @@ final class SessionViewModel: ObservableObject {
     /// Back to the resting state – with the wake word, the app listens for "Hey Claude" again.
     func goIdle() {
         guard !speechManager.isSpeaking else { return }
-        if canTalk && config.wakeWordEnabled {
+        if canTalk && wakeWordActive {
             speechManager.enterStandby()
         } else if shouldHoldMicIdle {
             // Tap-to-talk with the glasses on: keep the mic open (idle, audio dropped) so a tap
@@ -558,14 +785,15 @@ final class SessionViewModel: ObservableObject {
         audioReleaseTask?.cancel()
         // Idle policy (park / off when idle): the idle clock of the glasses session starts with the same event
         rayBanManager.appMayBeIdle()
-        guard config.releaseGlassesAudio else { return }
+        // Off until tap: idle means no audio session at all – released whatever the battery saver switch says
+        guard config.releaseGlassesAudio || idleOff else { return }
         audioReleaseTask = Task { @MainActor [weak self] in
             let begun = Date()
             var noted = false
             var wait: UInt64 = 4_000_000_000
             while !Task.isCancelled {
                 try? await Task.sleep(nanoseconds: wait)
-                guard let self, !Task.isCancelled, self.config.releaseGlassesAudio else { return }
+                guard let self, !Task.isCancelled, self.config.releaseGlassesAudio || self.idleOff else { return }
                 if self.speechManager.holdingIdle || self.speechManager.listenMode == .standby { return }
                 wait = 2_000_000_000
                 let waited = Date().timeIntervalSince(begun)
@@ -582,9 +810,14 @@ final class SessionViewModel: ObservableObject {
                 }
                 // Also give the speech recognizer of the glasses back (it stayed attached after every question)
                 self.rayBanManager.releaseIdleSpeech()
-                guard !AudioSessionManager.shared.released else { return } // nothing was switched on since
+                guard !AudioSessionManager.shared.released else { // nothing was switched on since
+                    self.restMediaTrigger(reason: "idle")
+                    return
+                }
                 if AudioSessionManager.shared.deactivate() {
                     self.rayBanManager.logGesture("Glasses audio released (battery saver)")
+                    // The voice audio is off: the tap is a media key again – take Now Playing (paused)
+                    self.restMediaTrigger(reason: "answer ended")
                     return
                 }
                 if waited > self.audioReleaseMaxWait {
@@ -676,6 +909,11 @@ final class SessionViewModel: ObservableObject {
         if url.scheme?.lowercased() == "raybanclaude", let action = url.host?.lowercased(),
            action == "listen" || action == "talk" || action == "photo" {
             rayBanManager.logGesture("URL action: \(action)")
+            if idleOff {
+                // Off until tap: the same way as the tap and Siri – open the glasses session first
+                Task { await triggerFromOutside(source: .url, photo: action == "photo") }
+                return
+            }
             Task { @MainActor [weak self] in
                 // Cold start: give connection and audio a moment
                 try? await Task.sleep(nanoseconds: 700_000_000)
@@ -737,6 +975,7 @@ final class SessionViewModel: ObservableObject {
         cameraManager.stop()
         rayBanManager.stop()
         frameSourceStatus = .disconnected
+        speechManager.wakeWordEnabled = wakeWordActive
         if canTalk { startActiveFrameSource() }
     }
 
@@ -954,7 +1193,7 @@ final class SessionViewModel: ObservableObject {
         isProcessing = true
         processingRoute = currentRoute
         errorMessage = nil
-        if config.thinkingKeepAlive, !config.wakeWordEnabled, !shouldHoldMicIdle {
+        if config.thinkingKeepAlive, !wakeWordActive, !shouldHoldMicIdle {
             // No mic open (glasses speech): iOS would put the app to sleep before the answer is here
             if config.releaseGlassesAudio {
                 // Battery saver: plain background time (about 30 s) – no sound, the glasses stay out of
@@ -1205,7 +1444,7 @@ final class SessionViewModel: ObservableObject {
     /// Say a problem aloud (short, local voice) – with the glasses on, a message on the screen is silence.
     /// Never while he is speaking or an answer is playing.
     private func sayProblem(_ text: String) {
-        guard activeFrameSource == .rayBan, config.glassesGestures,
+        guard activeFrameSource == .rayBan, config.glassesGestures || idleOff,
               state != .listening, !speechManager.isSpeaking else {
             if state != .listening, !speechManager.isSpeaking { goIdle() }
             return
