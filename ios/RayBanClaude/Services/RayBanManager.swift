@@ -410,12 +410,21 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     // MARK: Idle connection policy (v8.2)
 
     /// What the session does while nobody talks to Claude: park (pause), off after some minutes, or always on
-    var idlePolicy: IdleConnection = .park {
+    var idlePolicy: IdleConnection = .offUntilTrigger {
         didSet {
             guard idlePolicy != oldValue else { return }
-            idlePolicyChanged()
+            idlePolicyChanged(from: oldValue)
         }
     }
+    /// v8.3 "Off until tap": no session while idle. Nothing in this class opens one by itself – only
+    /// `openForTrigger()` (tap as media key, Siri, mic button) and a photo or listen the app asks for.
+    private var offMode: Bool { idlePolicy == .offUntilTrigger }
+    /// `offUntilTrigger`: stop the session this long after the app went to rest (answer spoken, nothing heard)
+    private let offCloseDelay: TimeInterval = 10
+    /// A trigger is opening the session right now (`openForTrigger`)
+    private var triggerOpening = false
+    /// The glasses' recognizer reported `started` for a listen request – "speak now" (for the trigger timing log)
+    var onGlassesSpeechStarted: (() -> Void)?
     /// `offWhenIdle`: stop the session after this many minutes without activity
     var idleOffMinutes = 3
     /// Asked before the session is parked: is the app still busy (thinking, speaking, listening)?
@@ -515,7 +524,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var wearables: any WearablesInterface { Wearables.shared }
 
     /// Session stays open after the photo (for gestures) – otherwise it ends with the camera
-    private var keepsSession: Bool { gesturesEnabled && deviceSession != nil }
+    private var keepsSession: Bool { (gesturesEnabled || offMode) && deviceSession != nil }
 
     /// Status without a running camera
     private var restingStatus: FrameSourceStatus { sessionPaused && !idleParked ? .error(Self.pausedMessage) : .standby }
@@ -588,6 +597,11 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         isArmed = true
         isSuspended = false
         guard startTask == nil, sessionTask == nil, deviceSession == nil else { return } // already running / starting
+        if offMode {
+            // Off until tap: nothing is opened or asked here – the trigger opens the session (and checks access)
+            if WearablesSupport.isConfigured, wearables.registrationState == .registered { connectionStatus = .standby }
+            return
+        }
         Task { [weak self] in
             guard let self, await self.ensureAccess(), self.isArmed, self.deviceSession == nil else { return }
             self.connectionStatus = .standby
@@ -880,7 +894,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         observeDevice(session.device)
         logGesture("Session started (state \(session.state))")
         logEnvironment(session)
-        startIdleWatch(parkAfter: unattended ? idleParkQuickDelay : idleParkDelay, keepActivity: true)
+        startIdleWatch(parkAfter: offMode ? offCloseDelay : (unattended ? idleParkQuickDelay : idleParkDelay), keepActivity: true)
 
         // 3. Gestures – independent of the photo, which may already be waiting
         if gesturesEnabled { scheduleInputsAttach(to: session, waitForDevice: true) }
@@ -1058,6 +1072,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Rebuild the gesture session (e.g. when the app comes to the foreground)
     func restoreGestureSession() {
         isSuspended = false
+        // Off until tap: opening the app opens no session
+        guard !offMode else { return }
         // Opening the app always brings the session back, also if it was closed for "not worn"
         parkTask?.cancel()
         parkTask = nil
@@ -1143,6 +1159,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Set up the session for gestures if none is running (idempotent)
     private func ensureGestureSession(resetRetries: Bool = false) {
         if resetRetries { sessionFailures = 0 }
+        // Off until tap: no session for gestures – it would cost the glasses battery all day
+        guard !offMode else { return }
         guard isArmed, !isSuspended, !parkedNotWorn, !closedIdle, gesturesEnabled, deviceSession == nil, sessionTask == nil, startTask == nil else { return }
         Task { [weak self] in
             guard let self else { return }
@@ -1159,6 +1177,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// app doesn't wrestle endlessly with another app (e.g. Meta AI) over the glasses
     private func scheduleSessionRetry() {
         // Temples closed: don't try – when they open, `apply` rebuilds the session
+        guard !offMode else { return } // off until tap: a lost session stays off until the next trigger
         guard isArmed, !isSuspended, gesturesEnabled, hingesOpen != false, sessionFailures < maxSessionRetries else { return }
         // Already scheduled (e.g. a startup error reports via the status and the return value) → count only once
         guard sessionRetryTask == nil else { return }
@@ -1242,7 +1261,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             if !resumedByApp, !alreadyListening, wasParked, idlePolicy != .alwaysOn {
                 handleGlassesResume(of: session, wasParked: wasParked)
             }
-            startIdleWatch(parkAfter: idleParkDelay)
+            startIdleWatch(parkAfter: offMode ? offCloseDelay : idleParkDelay)
         case .stopped:
             // Ended externally: tap and hold on the touchpad, temples closed, glasses off
             sessionEnded()
@@ -1397,12 +1416,19 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             ? (connectionStatus.isReady || connectionStatus == .connecting ? .standby : connectionStatus)
             : .disconnected
         teardown(status: status)
+        if offMode {
+            // Off until tap: a session the glasses ended stays off – the next trigger opens a new one
+            logGesture("OFF trigger – the glasses ended the session. The next tap, Siri or the mic button opens it again")
+            onSessionClosedIdle?()
+            return
+        }
         if lostWhilePaused { scheduleParkedReopen() } else { scheduleSessionRetry() }
     }
 
     /// Safety net: the glasses stopped a parked session. Do not reopen a started session in a loop –
     /// reopen once, park it at once, and do that at most every `parkedReopenMinGap`.
     private func scheduleParkedReopen() {
+        guard !offMode else { return }
         guard isArmed, !isSuspended, gesturesEnabled, !closedIdle, !parkedNotWorn, hingesOpen != false else { return }
         guard sessionRetryTask == nil else { return }
         let sinceLast = Date().timeIntervalSince(lastParkedReopenAt)
@@ -1448,14 +1474,24 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     // did not ask for is therefore the tap. `offWhenIdle` parks the same way and stops the session after
     // `idleOffMinutes`. Everything here runs on the phone: nothing asks the glasses for anything.
 
-    private func idlePolicyChanged() {
+    private func idlePolicyChanged(from old: IdleConnection) {
         logGesture("Idle connection: \(idlePolicy.rawValue)")
         idleTask?.cancel()
         idleTask = nil
+        if offMode {
+            // Off until tap: pending reopens are dropped; an open session is stopped by the idle watch
+            closedIdle = false
+            sessionRetryTask?.cancel()
+            sessionRetryTask = nil
+            if deviceSession != nil { startIdleWatch(parkAfter: offCloseDelay) }
+            return
+        }
         if idlePolicy != .offWhenIdle, closedIdle {
             closedIdle = false
             ensureGestureSession(resetRetries: true)
         }
+        // Coming from "off until tap" there is no session: the other policies hold one for the gestures
+        if old == .offUntilTrigger, deviceSession == nil { ensureGestureSession(resetRetries: true) }
         guard let session = deviceSession else { return }
         if idlePolicy == .alwaysOn {
             endIdleBackgroundTime()
@@ -1472,6 +1508,13 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Takes a little background time so iOS does not suspend the app before the session is parked.
     func appMayBeIdle() {
         lastActivityAt = Date()
+        if offMode {
+            // Off until tap: the stop clock starts now, whatever state the session is in
+            guard deviceSession != nil else { return }
+            beginIdleBackgroundTime()
+            if idleTask == nil { startIdleWatch(parkAfter: offCloseDelay, keepActivity: true) }
+            return
+        }
         guard idlePolicy != .alwaysOn, gesturesEnabled, let session = deviceSession, session.state == .started else { return }
         beginIdleBackgroundTime()
         if idleTask == nil { startIdleWatch(parkAfter: idleParkDelay, keepActivity: true) }
@@ -1481,8 +1524,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var idleBusyReason: String? {
         if isListeningOnGlasses || holdingPause { return "listening" }
         if camera != nil || startTask != nil || capturesInProgress > 0 || photoWaiter != nil { return "camera" }
-        if sessionTask != nil { return "session starting" }
-        if keepCameraForGestures { return "camera kept on (test)" }
+        if sessionTask != nil || triggerOpening { return "session starting" }
+        if keepCameraForGestures, !offMode { return "camera kept on (test)" }
         if isAppBusy?() == true { return "app busy" }
         return nil
     }
@@ -1491,7 +1534,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private func startIdleWatch(parkAfter: TimeInterval, keepActivity: Bool = false) {
         idleTask?.cancel()
         idleTask = nil
-        guard idlePolicy != .alwaysOn, gesturesEnabled, deviceSession != nil else { return }
+        guard idlePolicy != .alwaysOn, gesturesEnabled || offMode, deviceSession != nil else { return }
         if !keepActivity { lastActivityAt = Date() }
         idleParkAfter = parkAfter
         idleParkAttempts = 0
@@ -1513,17 +1556,25 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     /// One look at the idle state. Returns the seconds until the next look, nil when there is nothing left to do.
     private func idleTick() -> TimeInterval? {
-        guard idlePolicy != .alwaysOn, gesturesEnabled, isArmed, let session = deviceSession else {
+        guard idlePolicy != .alwaysOn, gesturesEnabled || offMode, isArmed, let session = deviceSession else {
             endIdleBackgroundTime()
             return nil
         }
         let now = Date()
         if idleBusyReason != nil {
             lastActivityAt = now
-            idleParkAfter = idleParkDelay
+            idleParkAfter = offMode ? offCloseDelay : idleParkDelay
             return idleBusyPoll
         }
         let idleFor = now.timeIntervalSince(lastActivityAt)
+        if offMode {
+            // Off until tap: no park – stop the session (started or paused) once the app has rested long enough
+            guard idleFor >= offCloseDelay else { return offCloseDelay - idleFor }
+            // Never touch the glasses during a phone call or while Meta AI has them – look again later
+            if activePhoneCall(logFalse: false) != nil || now < metaQuietUntil { return idleBusyPoll }
+            closeAfterTrigger(idleFor: idleFor)
+            return nil
+        }
         let offAfter = TimeInterval(max(1, idleOffMinutes) * 60)
         if idlePolicy == .offWhenIdle, idleFor >= offAfter {
             closeForIdle(idleFor: idleFor)
@@ -1568,6 +1619,15 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         session.pause()
     }
 
+    /// `offUntilTrigger`: stop the session (stop, not pause). The next trigger opens a new one.
+    private func closeAfterTrigger(idleFor: TimeInterval) {
+        let open = Date().timeIntervalSince(sessionStartedAt)
+        logGesture("OFF trigger – idle \(Int(idleFor)) s, session stopped after \(Int(open)) s open. The next tap, Siri or the mic button opens it again")
+        cancelPendingWork()
+        teardown(status: isArmed ? .standby : .disconnected)
+        onSessionClosedIdle?()
+    }
+
     /// `offWhenIdle`: stop the session fully. It opens again on a don event or when the app is opened.
     private func closeForIdle(idleFor: TimeInterval) {
         closedIdle = true
@@ -1578,6 +1638,14 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     /// Catch up on the off time when the app was suspended while its timer should have fired
     private func closeIfIdleTooLong() {
+        if offMode {
+            // Off until tap: a session must never outlive its question, also if the timer could not run
+            guard deviceSession != nil, sessionTask == nil, idleBusyReason == nil,
+                  activePhoneCall(logFalse: false) == nil, Date() >= metaQuietUntil else { return }
+            let idleFor = Date().timeIntervalSince(lastActivityAt)
+            if idleFor >= offCloseDelay + 20 { closeAfterTrigger(idleFor: idleFor) }
+            return
+        }
         guard idlePolicy == .offWhenIdle, gesturesEnabled, deviceSession != nil, sessionTask == nil,
               idleBusyReason == nil else { return }
         let idleFor = Date().timeIntervalSince(lastActivityAt)
@@ -1588,6 +1656,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Something asks for the session again (glasses put on, app opened): the idle clock restarts, and a
     /// session that `offWhenIdle` closed opens again.
     private func armFromIdle(reason: String) {
+        guard !offMode else { return } // off until tap: only a trigger opens the session
         lastActivityAt = Date()
         guard closedIdle else { return }
         closedIdle = false
@@ -1656,7 +1725,10 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             Task { @MainActor [weak self] in
                 guard let self else { return }
                 // iOS is about to suspend the app: park now rather than leave a started session behind
-                if self.idlePolicy != .alwaysOn, self.gesturesEnabled, let session = self.deviceSession,
+                if self.offMode, self.deviceSession != nil, self.idleBusyReason == nil {
+                    // Off until tap: never leave a session behind in a suspended app
+                    self.closeAfterTrigger(idleFor: Date().timeIntervalSince(self.lastActivityAt))
+                } else if self.idlePolicy != .alwaysOn, self.gesturesEnabled, let session = self.deviceSession,
                    session.state == .started, self.idlePauseRequestedAt == nil, self.idleBusyReason == nil,
                    Date() >= self.metaQuietUntil, self.activePhoneCall(logFalse: false) == nil {
                     self.requestIdlePark(of: session, idleFor: Date().timeIntervalSince(self.lastActivityAt))
@@ -1684,6 +1756,67 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         connState = label
         connSince = Date()
         connectionSummary = "\(label) since \(Self.clockFormat.string(from: connSince))"
+    }
+
+    // MARK: - Trigger from outside (v8.3)
+
+    /// `offUntilTrigger` stopped the session after the answer – the flow controller takes "Now Playing" back
+    var onSessionClosedIdle: (() -> Void)?
+
+    /// A session is open or being opened (for the trigger log)
+    var sessionLabel: String { deviceSession.map { "\($0.state)" } ?? "none" }
+    /// A phone call is going on (ringing, dialling or connected) – triggers are ignored then
+    var phoneCallActive: Bool { activePhoneCall(logFalse: false) != nil }
+    /// When the wear sensor last changed (put on / taken off) – a "play" right after it is the glasses' auto-play
+    var lastWearChangeAt: Date { lastDonChangeAt }
+    /// Battery level the glasses pushed last – never asks the glasses (for the log while no session is open)
+    var lastKnownBatteryLevel: Int? { batteryLevel }
+    var hasOpenSession: Bool { deviceSession != nil }
+
+    /// Open the glasses session for one question and wait until it is started. Used by the triggers that
+    /// work with no session (media key tap, Siri, mic button). Idempotent: a started session returns at once,
+    /// a second caller waits for the same setup.
+    /// - Returns: started or not, the time it took, and why not
+    func openForTrigger(source: String, timeout: TimeInterval = 8) async -> (ok: Bool, ms: Int, reason: String?) {
+        let begun = Date()
+        func ms() -> Int { Int(Date().timeIntervalSince(begun) * 1000) }
+        isArmed = true
+        isSuspended = false
+        lastActivityAt = Date()
+        if let session = deviceSession, session.state == .started, !sessionPaused, sessionTask == nil {
+            return (true, 0, nil)
+        }
+        guard WearablesSupport.isConfigured else { return (false, ms(), "Meta SDK not available") }
+        if let call = activePhoneCall(logFalse: false) { return (false, ms(), "phone call (\(call))") }
+        // The glasses were closed as "not worn": a trigger is a clear wish, open anyway
+        parkTask?.cancel()
+        parkTask = nil
+        parkedNotWorn = false
+        sessionFailures = 0
+        triggerOpening = true
+        defer { triggerOpening = false }
+        logGesture("TRIGGER \(source) – opening the glasses session (was \(sessionLabel))")
+        let work = Task { [weak self] () -> Bool in await self?.startedSession() != nil }
+        let deadline = begun.addingTimeInterval(timeout)
+        // Same actor as this function: the flag is only read and written on the main actor
+        var finished: Bool?
+        let watcher = Task { @MainActor in finished = await work.value }
+        while finished == nil, Date() < deadline {
+            if let session = deviceSession, session.state == .started, !sessionPaused, sessionTask == nil { break }
+            try? await Task.sleep(nanoseconds: pollInterval)
+        }
+        watcher.cancel()
+        if let session = deviceSession, session.state == .started, !sessionPaused {
+            lastActivityAt = Date()
+            return (true, ms(), nil)
+        }
+        // Not started in time (or refused): leave nothing half-open behind
+        var reason = "not started within \(Int(timeout)) s"
+        if finished == false, case .error(let message) = connectionStatus { reason = message }
+        work.cancel()
+        cancelPendingWork()
+        if deviceSession != nil { teardown(status: .standby) }
+        return (false, ms(), reason)
     }
 
     // MARK: - Gestures (MWDATInputs, experimental)
@@ -1965,6 +2098,19 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             self.deliverGlassesSpeech(self.speechHeard)
         }
         guard let session = deviceSession else {
+            if offMode {
+                // Off until tap: the app asked to listen (mic button, follow-up) – open the session for it.
+                // Speech starts when the session reports `started` (openSession → startGlassesSpeechIfWanted).
+                guard !triggerOpening, sessionTask == nil else { return }
+                Task { [weak self] in
+                    guard let self else { return }
+                    let opened = await self.openForTrigger(source: "listen")
+                    if !opened.ok, self.isListeningOnGlasses, self.speechListenID == id {
+                        self.endGlassesSpeech(reason: "glasses session did not start (\(opened.reason ?? "?"))")
+                    }
+                }
+                return
+            }
             armFromIdle(reason: "app")
             ensureGestureSession(resetRetries: true)
             return
@@ -2156,6 +2302,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             if isListeningOnGlasses {
                 speechRan = true
                 logGesture("Glasses speech: started – speak now")
+                onGlassesSpeechStarted?()
             }
         } else if stopped {
             // `stopped` is also the initial state – only a recognizer that was listening counts
@@ -2351,7 +2498,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             + " · worn \(glassesWorn) · wear \(lastDonState ?? "?") · hinges \(hingesOpen.map { $0 ? "open" : "closed" } ?? "?")"
             + " · camera \(camera != nil ? "ON" : "off") · speech \(speech != nil ? "attached" : "no")"
             + " · inputs \(inputs != nil ? "attached" : "no") · listening \(isListeningOnGlasses)"
-            + " · idle \(idlePolicy.rawValue)\(idleParked ? " (parked)" : "")\(closedIdle ? " (off: idle)" : "") · conn \(connectionSummary)"
+            + " · idle \(idlePolicy.rawValue)\(idleParked ? " (parked)" : "")\(closedIdle ? " (off: idle)" : "")\(offMode && deviceSession == nil ? " (off until trigger)" : "") · conn \(connectionSummary)"
     }
     /// Photos being taken right now (camera start, exposure wait, retries) – the stream must stay on
     private var capturesInProgress = 0
@@ -2410,7 +2557,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         if let level, level >= 0 {
             batteryLevel = level
             // Battery proof: one line per level the glasses push (never asked for – no cost for the glasses)
-            if level != lastLoggedBattery {
+            // Off until tap: only while a session is open anyway – the log never keeps or opens the link
+            if level != lastLoggedBattery, !offMode || deviceSession != nil {
                 lastLoggedBattery = level
                 logGesture("BATT \(level)% · conn \(connState) · since \(Self.clockFormat.string(from: connSince))"
                     + " · speech \(speech != nil ? "y" : "n") · audio \(AudioSessionManager.shared.isActive ? "y" : "n")")

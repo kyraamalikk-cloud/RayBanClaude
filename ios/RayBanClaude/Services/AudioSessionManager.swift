@@ -139,6 +139,55 @@ final class AudioSessionManager {
         }
     }
 
+    // MARK: Now Playing claim (v8.3, media key trigger)
+
+    /// For the short silent clip that makes this app the "Now Playing" app: plain playback, NOT mixable
+    /// (iOS gives the media keys only to an app whose audio does not mix), no microphone, no call mode.
+    /// Only used while the voice session is off – `isActive` stays false, so nothing else thinks audio is on.
+    func beginNowPlayingClaim() throws {
+        let session = AVAudioSession.sharedInstance()
+        if session.category != .playback || session.mode != .default || session.categoryOptions != [] {
+            try session.setCategory(.playback, mode: .default, options: [])
+        }
+        try session.setActive(true)
+    }
+
+    /// The clip is over: audio off again (the glasses get no stream). Not when the voice session was
+    /// switched on in between (a question started) – that one owns the audio then.
+    @discardableResult
+    func endNowPlayingClaim() -> Bool {
+        guard !isActive else { return true }
+        do {
+            // Notify: a player that was interrupted by the clip after all gets its audio back
+            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            return true
+        } catch {
+            DiagLog.shared.log("Audio session OFF after the Now Playing claim failed: \(error)")
+            return false
+        }
+    }
+
+    /// Another app plays audio right now (music, a podcast, a video)
+    var isOtherAudioPlaying: Bool { AVAudioSession.sharedInstance().isOtherAudioPlaying }
+
+    /// Where sound goes right now: the glasses, another Bluetooth or car device, or the iPhone itself
+    enum OutputKind: String { case glasses, otherDevice = "other device", phone }
+    var outputKind: OutputKind {
+        let outputs = AVAudioSession.sharedInstance().currentRoute.outputs
+        if outputs.contains(where: Self.isMetaGlassesName) { return .glasses }
+        let external: [AVAudioSession.Port] = [.bluetoothA2DP, .bluetoothHFP, .bluetoothLE, .carAudio, .airPlay, .headphones, .usbAudio]
+        return outputs.contains { external.contains($0.portType) } ? .otherDevice : .phone
+    }
+
+    private static func isMetaGlassesName(_ port: AVAudioSessionPortDescription) -> Bool {
+        guard [.bluetoothA2DP, .bluetoothHFP, .bluetoothLE].contains(port.portType) else { return false }
+        let name = port.portName.lowercased()
+        return ["ray-ban", "rayban", "ray ban", "meta", "oakley"].contains { name.contains($0) }
+    }
+
+    /// When the audio route last changed (glasses connected, car, headphones) – for the auto-play guard
+    private(set) var lastRouteChangeAt: Date = .distantPast
+
     private func setupNotifications() {
         NotificationCenter.default.addObserver(
             self, selector: #selector(handleInterruption),
@@ -154,6 +203,10 @@ final class AudioSessionManager {
         guard let raw = notification.userInfo?[AVAudioSessionRouteChangeReasonKey] as? UInt,
               let reason = AVAudioSession.RouteChangeReason(rawValue: raw) else { return }
         DiagLog.shared.log("Audio route change (reason \(raw)) · \(routeSummary)")
+        if reason == .newDeviceAvailable || reason == .oldDeviceUnavailable {
+            lastRouteChangeAt = Date()
+            NotificationCenter.default.post(name: .audioOutputDeviceChanged, object: nil)
+        }
         // Glasses (back) or route changed externally → take the glasses back
         if !released, reason == .newDeviceAvailable || reason == .override || reason == .routeConfigurationChange {
             routeToBluetoothMicIfAvailable()
@@ -182,4 +235,6 @@ final class AudioSessionManager {
 extension Notification.Name {
     static let audioInterruptionBegan = Notification.Name("audioInterruptionBegan")
     static let audioInterruptionEnded = Notification.Name("audioInterruptionEnded")
+    /// A sound device came or went (glasses connected, car, headphones)
+    static let audioOutputDeviceChanged = Notification.Name("audioOutputDeviceChanged")
 }
