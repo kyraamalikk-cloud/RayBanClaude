@@ -340,6 +340,7 @@ struct SettingsView: View {
                 LabeledContent("Tap trigger", value: MediaTapTrigger.shared.summary)
             }
             Toggle("Siri / Action Button trigger", isOn: $viewModel.config.siriTrigger)
+            Toggle("Beep when listening", isOn: $viewModel.config.listenBeep)
         } header: {
             Text("Start Claude")
         } footer: {
