@@ -44,6 +44,9 @@ final class AudioSessionManager {
 
     private var switchedOn = false
 
+    /// The app's audio session is on right now (the glasses may be in Bluetooth call mode)
+    var isActive: Bool { switchedOn && !released }
+
     /// For the diagnostics: category, mode, and where sound goes in and out
     var routeSummary: String {
         let session = AVAudioSession.sharedInstance()
@@ -115,9 +118,19 @@ final class AudioSessionManager {
     @discardableResult
     func deactivate(caller: String = #function, file: String = #fileID) -> Bool {
         do {
-            try AVAudioSession.sharedInstance().setActive(false, options: .notifyOthersOnDeactivation)
+            let session = AVAudioSession.sharedInstance()
+            try session.setActive(false, options: .notifyOthersOnDeactivation)
             released = true
-            DiagLog.shared.log("Audio session OFF (\(file) \(caller))")
+            // Back to the iOS default: the category used to stay PlayAndRecord/VoiceChat after the release.
+            // The session is off here, so nothing is re-routed; configureForVoiceChat() sets it again when needed.
+            let category: String
+            do {
+                try session.setCategory(.soloAmbient, mode: .default, options: [])
+                category = " · category reset"
+            } catch {
+                category = " · category reset failed: \(error.localizedDescription)"
+            }
+            DiagLog.shared.log("Audio session OFF (\(file) \(caller))\(category)")
             return true
         } catch {
             print("[Audio] Deactivate failed: \(error)")

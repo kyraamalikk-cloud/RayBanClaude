@@ -13,7 +13,7 @@ import UserNotifications
 /// Action that Claude triggers on the iPhone via the `phone_action` tool
 struct PhoneAction: Identifiable {
     enum Kind: String {
-        case timer, alarm, cancel_timer, call, message, navigate, reminder, save_photo, location
+        case timer, alarm, cancel_timer, list_timers, call, message, navigate, reminder, save_photo, location
     }
 
     let id: String
@@ -115,6 +115,8 @@ final class PhoneActionHandler: NSObject, ObservableObject {
                                   isAlarm: true)
         case .cancel_timer:
             return await cancelTimers(matching: action.label)
+        case .list_timers:
+            return await listTimers()
         case .call:
             return await prepareContactAction(action, kind: .call, verb: "Call")
         case .message:
@@ -240,7 +242,8 @@ final class PhoneActionHandler: NSObject, ObservableObject {
     private func schedule(label: String, fireDate: Date, trigger: UNNotificationTrigger, isAlarm: Bool) async -> ActionResult {
         let id = Self.idPrefix + UUID().uuidString
         let timer = RunningTimer(id: id, label: label, fireDate: fireDate, isAlarm: isAlarm)
-        let allowed = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+        let permission = await notificationPermission(maxWait: 2)
+        let allowed = permission == .allowed
         if allowed {
             let content = UNMutableNotificationContent()
             content.title = isAlarm ? "⏰ \(label)" : "⏱ \(label)"
@@ -263,8 +266,79 @@ final class PhoneActionHandler: NSObject, ObservableObject {
         timers.append(timer)
         timers.sort { $0.fireDate < $1.fireDate }
         let when = isAlarm ? "at \(Self.timeFormatter.string(from: fireDate))" : Self.describe(duration: fireDate.timeIntervalSinceNow)
-        let note = allowed ? "" : " (notifications are off – only rings while the app is open)"
+        let note: String
+        switch permission {
+        case .allowed: note = ""
+        case .denied: note = " (notifications are off – only rings while the app is open)"
+        case .unanswered: note = " (notifications not allowed yet – open the app once to allow them; until then it only rings while the app is open)"
+        }
         return ActionResult(ok: true, message: "\(isAlarm ? "Alarm" : "Timer") “\(label)” set \(when)\(note)")
+    }
+
+    // MARK: Notification permission
+
+    private enum NotificationPermission {
+        case allowed, denied
+        /// Never asked, and iOS did not answer in time (it cannot show the question while the app is in the background)
+        case unanswered
+    }
+
+    private var askedForNotifications = false
+
+    /// Ask for the notification permission while the app is open, so a timer set later from the glasses
+    /// (app in the background, where iOS shows no question) does not have to. Asks at most once per start.
+    func requestNotificationPermissionIfNeeded() async {
+        guard !askedForNotifications, !DemoMode.isActive else { return }
+        let status = await center.notificationSettings().authorizationStatus
+        guard status == .notDetermined, UIApplication.shared.applicationState == .active else { return }
+        askedForNotifications = true
+        let granted = (try? await center.requestAuthorization(options: [.alert, .sound])) ?? false
+        DiagLog.shared.log("Notification permission asked at app open: \(granted ? "allowed" : "not allowed")")
+    }
+
+    /// Current permission. If it was never asked, ask now – but wait at most `maxWait` seconds for the answer
+    /// (in the background the question never appears and the request used to hang).
+    private func notificationPermission(maxWait: TimeInterval) async -> NotificationPermission {
+        switch await center.notificationSettings().authorizationStatus {
+        case .authorized, .provisional, .ephemeral:
+            return .allowed
+        case .denied:
+            return .denied
+        case .notDetermined:
+            break
+        @unknown default:
+            return .denied
+        }
+        let answer: Bool? = await withCheckedContinuation { (continuation: CheckedContinuation<Bool?, Never>) in
+            let once = OnceFlag() // shared helper (ClaudeBridge.swift): the answer or the timeout wins, not both
+            UNUserNotificationCenter.current().requestAuthorization(options: [.alert, .sound]) { granted, _ in
+                if once.take() { continuation.resume(returning: granted) }
+            }
+            DispatchQueue.main.asyncAfter(deadline: .now() + maxWait) {
+                if once.take() { continuation.resume(returning: nil) }
+            }
+        }
+        guard let answer else {
+            DiagLog.shared.log("Notification permission: no answer within \(Int(maxWait)) s – timer runs in the app only")
+            return .unanswered
+        }
+        return answer ? .allowed : .denied
+    }
+
+    /// Running timers and alarms with the time left – for "how long is left on my timer?"
+    func listTimers() async -> ActionResult {
+        await refreshTimers()
+        let now = Date()
+        let running = timers.filter { $0.fireDate > now }
+        guard !running.isEmpty else { return ActionResult(ok: true, message: "No timers or alarms are running") }
+        let lines = running.map { timer -> String in
+            let left = Self.describe(duration: timer.fireDate.timeIntervalSince(now)).replacingOccurrences(of: "for ", with: "")
+            return timer.isAlarm
+                ? "Alarm “\(timer.label)” at \(Self.timeFormatter.string(from: timer.fireDate)) (\(left) left)"
+                : "Timer “\(timer.label)”: \(left) left"
+        }
+        let count = running.count == 1 ? "1 running" : "\(running.count) running"
+        return ActionResult(ok: true, message: "\(count) – " + lines.joined(separator: "; "))
     }
 
     func cancelTimers(matching label: String?) async -> ActionResult {

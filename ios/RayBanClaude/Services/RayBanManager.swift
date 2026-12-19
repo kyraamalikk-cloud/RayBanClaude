@@ -24,6 +24,10 @@ enum GlassesGesture: Equatable {
 /// camera, however, only starts for a photo (camera → stream → photo) and switches off again after a short
 /// grace period. If gestures are turned off, the session ends together with the camera.
 ///
+/// v8.2: a started session costs the glasses about 12 % battery per hour, so the session is only kept
+/// started while Claude is in use. See "Idle connection policy" below: the app pauses ("parks") the
+/// session when idle, and the touchpad tap that resumes it is taken as "listen".
+///
 /// Flow according to the SDK: registration → camera permission → start DeviceSession →
 /// wait for `.started` → attach inputs · per photo: add camera → audio (HFP) → stream.
 @MainActor
@@ -160,10 +164,15 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     /// Manually or automatically rebuild the gesture link (inputs only, session stays)
-    func reattachGestures(reason: String) {
+    func reattachGestures(reason: String, manual: Bool = false) {
         logGesture("Reattach: \(reason)")
         inputsBlocked = false
         inputsRetries = 0
+        // Only the button in Settings tries again after the glasses refused the inputs in this run
+        if manual {
+            inputsDeniedThisRun = false
+            inputsAttachCount = 0
+        }
         guard gesturesEnabled else { return }
         if let session = deviceSession, session.state == .started {
             inputsAttachTask?.cancel()
@@ -187,18 +196,38 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     var buttonInputsEnabled = true {
         didSet {
             guard buttonInputsEnabled != oldValue else { return }
-            logGesture("Buttons (double-tap/capture): \(buttonInputsEnabled ? "on" : "off – tap-only, inputs are not attached")")
-            if buttonInputsEnabled {
-                if gesturesEnabled, let session = deviceSession, session.state == .started, inputs == nil {
-                    scheduleInputsAttach(to: session, waitForDevice: false)
-                }
-            } else {
-                inputsAttachTask?.cancel()
-                inputsAttachTask = nil
-                detachInputs(from: deviceSession)
-                gestureHint = nil
-            }
+            logGesture("Buttons (capture/action button): \(buttonInputsEnabled ? "on" : "off")")
+            inputsSettingChanged()
         }
+    }
+    /// Double tap on the touchpad (`InputEvent.select`) = listen. Needs the inputs capability; with the
+    /// buttons off only the touchpad is attached, so the capture button stays with Meta AI.
+    var doubleTapListens = true {
+        didSet {
+            guard doubleTapListens != oldValue else { return }
+            logGesture("Double tap = talk: \(doubleTapListens ? "on" : "off")")
+            inputsSettingChanged()
+        }
+    }
+    /// Inputs are attached for the buttons, or only for the double tap. Neither = tap-only: the single
+    /// tap (session pause/resume) needs no inputs.
+    private var inputsWanted: Bool { buttonInputsEnabled || doubleTapListens }
+    /// The glasses refused the inputs for this app (permission, not offered) – not asked again in this run
+    private var inputsDeniedThisRun = false
+    /// Double tap only: inputs that never became active are given up after this many attaches (one log line)
+    private var inputsEverActive = false
+    private var inputsAttachCount = 0
+    private let maxSilentInputsAttaches = 5
+
+    /// The sources changed: drop the capability and attach it anew with the new configuration
+    private func inputsSettingChanged() {
+        inputsAttachTask?.cancel()
+        inputsAttachTask = nil
+        detachInputs(from: deviceSession)
+        gestureHint = nil
+        inputsBlocked = false
+        guard inputsWanted, gesturesEnabled, let session = deviceSession, session.state == .started else { return }
+        scheduleInputsAttach(to: session, waitForDevice: false)
     }
 
     // MARK: Glasses speech (MWDATSpeech, experimental)
@@ -270,6 +299,17 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Longest sentence – well below the ~60 s after which the capability goes silent (Meta known issue)
     private let speechMaxDuration: TimeInterval = 30
     private let speechAttachRetryDelay: UInt64 = 500_000_000   // 0.5 s
+    /// Watchdog: the recognizer goes silent after about a minute without saying so (Meta known issue).
+    /// While listening, no text for `speechStaleAfter` → stop() + start(), once per question.
+    var speechWatchdogEnabled = true
+    /// When the recognizer last reported `started` or delivered a text
+    private var speechFreshAt: Date = .distantPast
+    /// The watchdog asked for stop() and waits for `stopped` to call start()
+    private var speechRestarting = false
+    /// The watchdog already restarted the recognizer for this question
+    private var speechKicked = false
+    private var speechStaleTask: Task<Void, Never>?
+    private let speechStaleAfter: TimeInterval = 50
 
     // MARK: SDK objects
 
@@ -293,8 +333,54 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var photoWaiter: CheckedContinuation<Data?, Never>?
     private var photoRequestID = 0
     /// Phone calls: the glasses pause the session on their own then – that is not a tap
-    private let callObserver = CXCallObserver()
-    private var phoneCallActive: Bool { callObserver.calls.contains { !$0.hasEnded } }
+    private let callWatcher = CXCallObserver()
+    /// When this app first saw each call the system lists
+    private var callFirstSeen: [UUID: Date] = [:]
+    private var lastCallEndedAt: Date = .distantPast
+    /// A listed call that never connects cannot ring longer than this – after it, it is a false call
+    private let unconnectedCallLimit: TimeInterval = 90
+
+    override init() {
+        super.init()
+        // With a delegate the observer follows every call change (and the log shows it)
+        callWatcher.setDelegate(self, queue: nil)
+    }
+
+    /// A phone call that is really going on (ringing, dialling or connected), as one line for the log.
+    /// `CXCallObserver.calls` alone can list an entry that never connects and never ends: that is no call.
+    private func activePhoneCall(logFalse: Bool = true) -> String? {
+        let now = Date()
+        let open = callWatcher.calls.filter { !$0.hasEnded }
+        callFirstSeen = callFirstSeen.filter { entry in open.contains { $0.uuid == entry.key } }
+        guard !open.isEmpty else { return nil }
+        var real: [String] = []
+        var unreal: [String] = []
+        for call in open {
+            let firstSeen = callFirstSeen[call.uuid] ?? now
+            callFirstSeen[call.uuid] = firstSeen
+            let age = now.timeIntervalSince(firstSeen)
+            let label = "\(call.isOutgoing ? "outgoing" : "incoming") · \(call.hasConnected ? "connected" : "not connected")"
+                + "\(call.isOnHold ? " · on hold" : "") · seen \(Int(age)) s ago"
+            if call.hasConnected || age < unconnectedCallLimit { real.append(label) } else { unreal.append(label) }
+        }
+        if real.isEmpty {
+            if logFalse {
+                logGesture("False call: the system lists \(open.count) call(s) that never connected (\(unreal.joined(separator: "; "))) – treated as no call")
+            }
+            return nil
+        }
+        return real.joined(separator: "; ")
+    }
+
+    fileprivate func callChanged(id: UUID, outgoing: Bool, connected: Bool, ended: Bool, onHold: Bool) {
+        if ended {
+            callFirstSeen[id] = nil
+            lastCallEndedAt = Date()
+        } else if callFirstSeen[id] == nil {
+            callFirstSeen[id] = Date()
+        }
+        logGesture("Phone call \(ended ? "ended" : (connected ? "connected" : (outgoing ? "dialling" : "ringing")))\(onHold ? " (on hold)" : "")")
+    }
     /// Glasses are selected as the image source and ready (camera only starts on demand)
     private var isArmed = false
     /// Released before the app is suspended – don't reopen a session on its own
@@ -321,12 +407,75 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// capability, and addInputs() is refused with "already active" until it is removed.
     private var inputsRemovalPending = false
 
+    // MARK: Idle connection policy (v8.2)
+
+    /// What the session does while nobody talks to Claude: park (pause), off after some minutes, or always on
+    var idlePolicy: IdleConnection = .park {
+        didSet {
+            guard idlePolicy != oldValue else { return }
+            idlePolicyChanged()
+        }
+    }
+    /// `offWhenIdle`: stop the session after this many minutes without activity
+    var idleOffMinutes = 3
+    /// Asked before the session is parked: is the app still busy (thinking, speaking, listening)?
+    var isAppBusy: (() -> Bool)?
+    /// "started since 14:02" / "parked since 14:03" / "off since 14:10" – for Settings and the battery log
+    @Published private(set) var connectionSummary = "off"
+
+    /// The session is paused because this app asked for it (parked). A resume it did not ask for is the tap.
+    private var idleParked = false
+    /// `pause()` was sent for the idle park and the glasses have not confirmed it yet
+    private var idlePauseRequestedAt: Date?
+    private var idleParkAttempts = 0
+    /// When this app last sent `resume()` – the `started` that follows is ours, not a tap
+    private var lastResumeRequestAt: Date?
+    /// `offWhenIdle` closed the session – it opens again on a don event or when the app is opened
+    private var closedIdle = false
+    private var idleTask: Task<Void, Never>?
+    private var lastActivityAt = Date()
+    /// Idle time after which the session is parked – shorter right after a background start
+    private var idleParkAfter: TimeInterval = 10
+    private var idleBackgroundTask: UIBackgroundTaskIdentifier = .invalid
+    private var recentUnparks: [Date] = []
+    /// When a tap last woke the parked session – a pause right after it is the second tap of a double tap
+    private var lastUnparkTapAt: Date?
+    private let doubleTapWindow: TimeInterval = 1.0
+    /// Safety net: a parked session the glasses stopped is reopened once, not in a loop
+    private var lastParkedReopenAt: Date = .distantPast
+    private var parkSoonAfterOpen = false
+    private var connState = "off"
+    private var connSince = Date()
+    private var lastLoggedBattery: Int?
+
+    private let idleParkDelay: TimeInterval = 10
+    /// Session opened with nobody asking for it (iOS woke the app, reopen after a loss): park at once
+    private let idleParkQuickDelay: TimeInterval = 4
+    private let idleBusyPoll: TimeInterval = 3
+    /// The `paused` state must arrive this soon after `pause()` to count as ours
+    private let idlePauseConfirmWindow: TimeInterval = 3
+    /// The `started` state must arrive this soon after `resume()` to count as ours
+    private let resumeConfirmWindow: TimeInterval = 4
+    private let maxIdleParkAttempts = 3
+    private let parkedReopenMinGap: TimeInterval = 180
+    /// A resume right after a phone call is the glasses giving the session back, not a tap
+    private let callEndQuiet: TimeInterval = 8
+
+    private static let clockFormat: DateFormatter = {
+        let f = DateFormatter(); f.dateFormat = "HH:mm"; return f
+    }()
+
     /// For photos only: according to Meta, `hvc1` also delivers with the iPhone locked (background) – `raw` only in the foreground.
     /// Medium resolution spares Bluetooth and battery; the photos themselves still arrive at 1440×1080.
     private let streamConfig = StreamConfiguration(videoCodec: .hvc1, resolution: .medium, frameRate: 15)
     /// As in Meta's BirdSpotter example: touchpad and both buttons. The capture button alone
     /// reported “active” there but delivered nothing. “Back” belongs to the app – otherwise it ends the session.
-    private let inputsConfig = InputsConfiguration(sources: [.captouch, .captureButton, .actionButton], consumeBack: true)
+    /// Double tap only (buttons off): the touchpad alone, so Meta AI keeps the capture button (photo/video).
+    private var inputsConfig: InputsConfiguration {
+        buttonInputsEnabled
+            ? InputsConfiguration(sources: [.captouch, .captureButton, .actionButton], consumeBack: true)
+            : InputsConfiguration(sources: [.captouch], consumeBack: true)
+    }
     /// Meta: at least a 2 s pause between two sessions, otherwise the glasses can hang
     private let sessionGap: TimeInterval = 2
     private var lastTeardown: Date = .distantPast
@@ -369,7 +518,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private var keepsSession: Bool { gesturesEnabled && deviceSession != nil }
 
     /// Status without a running camera
-    private var restingStatus: FrameSourceStatus { sessionPaused ? .error(Self.pausedMessage) : .standby }
+    private var restingStatus: FrameSourceStatus { sessionPaused && !idleParked ? .error(Self.pausedMessage) : .standby }
 
     func configure(frameInterval: TimeInterval = 1.0, jpegQuality: CGFloat = 0.85) {
         gate.update(frameInterval: frameInterval, jpegQuality: jpegQuality)
@@ -474,6 +623,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// demand and switches it off again after a short grace period.
     func capturePhoto() async -> Data? {
         guard isArmed else { return nil }
+        lastActivityAt = Date()
         capturesInProgress += 1
         defer { capturesInProgress -= 1 }
         if !isRunning {
@@ -627,7 +777,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             case .started:
                 return session
             case .paused:
-                connectionStatus = .error(Self.pausedMessage)
+                // Parked (or left paused) and a photo needs the session: resume it and wait for `started`
+                if await unparkForWork(session), deviceSession === session, sessionTask == nil { return session }
+                if deviceSession === session, session.state == .paused { connectionStatus = .error(Self.pausedMessage) }
                 return nil
             default:
                 // Stuck or already ended → tear down cleanly and rebuild
@@ -698,7 +850,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         session.errorPublisher.listen { [weak self] error in
             Task { @MainActor [weak self] in
                 guard let self, self.deviceSession === session else { return }
-                self.logGesture("Session error: \(error) – \(error.localizedDescription)")
+                self.logGesture("Session error: \(error) – \(self.describe(error))")
             }
         }.store(in: sessionTokens)
         do {
@@ -717,9 +869,18 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         }
         sessionStartedAt = Date()
         keepCameraRestarts = 0
+        closedIdle = false
+        // Idle policy: nobody asked for this session (iOS woke the app in the background, or it is the one
+        // reopen after the glasses stopped a parked session) → park almost at once, no long started time
+        let unattended = parkSoonAfterOpen || UIApplication.shared.applicationState != .active
+        let keepIdleClock = parkSoonAfterOpen // the reopen is no activity: the off timer runs on
+        parkSoonAfterOpen = false
+        if !keepIdleClock { lastActivityAt = Date() }
+        refreshConnectionState()
         observeDevice(session.device)
         logGesture("Session started (state \(session.state))")
         logEnvironment(session)
+        startIdleWatch(parkAfter: unattended ? idleParkQuickDelay : idleParkDelay, keepActivity: true)
 
         // 3. Gestures – independent of the photo, which may already be waiting
         if gesturesEnabled { scheduleInputsAttach(to: session, waitForDevice: true) }
@@ -901,6 +1062,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         parkTask?.cancel()
         parkTask = nil
         parkedNotWorn = false
+        armFromIdle(reason: "app")
         ensureGestureSession(resetRetries: true)
     }
 
@@ -967,6 +1129,13 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         deviceSession = nil
         sessionHadCamera = false
         sessionPaused = false
+        idleTask?.cancel()
+        idleTask = nil
+        idleParked = false
+        idlePauseRequestedAt = nil
+        lastResumeRequestAt = nil
+        endIdleBackgroundTime()
+        refreshConnectionState()
     }
 
     // MARK: - Persistent session for gestures
@@ -974,7 +1143,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// Set up the session for gestures if none is running (idempotent)
     private func ensureGestureSession(resetRetries: Bool = false) {
         if resetRetries { sessionFailures = 0 }
-        guard isArmed, !isSuspended, !parkedNotWorn, gesturesEnabled, deviceSession == nil, sessionTask == nil, startTask == nil else { return }
+        guard isArmed, !isSuspended, !parkedNotWorn, !closedIdle, gesturesEnabled, deviceSession == nil, sessionTask == nil, startTask == nil else { return }
         Task { [weak self] in
             guard let self else { return }
             guard await self.startedSession() != nil else {
@@ -1005,10 +1174,31 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private func handle(sessionState state: DeviceSessionState, of session: DeviceSession) {
         guard deviceSession === session else { return } // old session
         if state != .paused, state != .started { logGesture("Session state: \(state)") }
+        defer { refreshConnectionState() }
         switch state {
         case .paused:
             guard !sessionPaused else { return }
             sessionPaused = true
+            // Our own pause (idle park) is never a tap: the app asked for it a moment ago
+            let pausedByApp = idlePauseRequestedAt.map { Date().timeIntervalSince($0) < idlePauseConfirmWindow } ?? false
+            idlePauseRequestedAt = nil
+            if pausedByApp {
+                idleParked = true
+                idleParkAttempts = 0
+                connectionStatus = .standby
+                logGesture("PARK – session paused by the app (idle). A tap on the touchpad wakes it")
+                // Speech and inputs were removed before the pause – this only clears what came back in between
+                detachInputs(from: session)
+                if let busy = idleBusyReason {
+                    // A question or photo began while the pause was on its way: take it back at once
+                    logGesture("UNPARK app – \(busy) began while parking")
+                    requestResume(of: session)
+                    return
+                }
+                detachSpeech(from: session)
+                endIdleBackgroundTime()
+                return
+            }
             connectionStatus = .error(Self.pausedMessage)
             // Beta capabilities don't survive a pause (Meta known issue) – drop them now, re-add on resume
             logGesture("Session paused (\(contextLabel))")
@@ -1018,10 +1208,18 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .started:
             guard sessionPaused else { return }
             sessionPaused = false
+            let wasParked = idleParked
+            idleParked = false
+            idlePauseRequestedAt = nil
+            // Our own resume (tap flow, photo, app) is never a tap: the app asked for it a moment ago
+            let resumedByApp = lastResumeRequestAt.map { Date().timeIntervalSince($0) < resumeConfirmWindow } ?? false
+            lastResumeRequestAt = nil
+            // Already listening (held pause, or a question that waited for the session): nothing new to start
+            let alreadyListening = isListeningOnGlasses || holdingPause
             resumeTask?.cancel()
             resumeTask = nil
             connectionStatus = isRunning ? .connected : .standby
-            logGesture("Session resumed")
+            logGesture("Session resumed (\(resumedByApp ? "by the app" : "by the glasses")\(wasParked ? ", was parked" : ""))")
             if holdingPause {
                 // Resumed by the glasses themselves (second tap) while they listened paused – the recognizer
                 // is gone with the resume; start it again the normal way
@@ -1038,6 +1236,13 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 inputsRetries = 0
                 scheduleInputsAttach(to: session, waitForDevice: true)
             }
+            // Idle policy: a resume of a session THIS APP parked, that nobody here asked for, is the tap on
+            // the touchpad. A session the glasses paused themselves (Meta AI, cancel tap, phone call) resumes
+            // without listening, as before – the Meta AI rules stay as they were.
+            if !resumedByApp, !alreadyListening, wasParked, idlePolicy != .alwaysOn {
+                handleGlassesResume(of: session, wasParked: wasParked)
+            }
+            startIdleWatch(parkAfter: idleParkDelay)
         case .stopped:
             // Ended externally: tap and hold on the touchpad, temples closed, glasses off
             sessionEnded()
@@ -1053,14 +1258,24 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     /// after putting the glasses on, or with the glasses off, are not taken as a tap.
     private func handleDevicePause(of session: DeviceSession) {
         guard gesturesEnabled else { return }
-        guard !phoneCallActive else {
+        if let call = activePhoneCall() {
             // Never listen in on a call and never fight the glasses over it – a tap after the call works again
-            logGesture("Pause during a phone call – not taken as a tap, no resume")
+            logGesture("Pause during a phone call (\(call)) – not taken as a tap, no resume")
             return
         }
         let now = Date()
         let worn = !(lastDonState?.hasSuffix("doffed") ?? false)
         let settled = now.timeIntervalSince(sessionStartedAt) > 3 && now.timeIntervalSince(lastDonChangeAt) > 3
+        if doubleTapListens, let woke = lastUnparkTapAt, now.timeIntervalSince(woke) < doubleTapWindow {
+            // Double tap on a parked session: the first tap woke it (already listening), the second paused it
+            // again. Not a cancel and not Meta AI – resume and go on listening.
+            lastUnparkTapAt = nil
+            logGesture(String(format: "Pause %.1f s after the wake-up tap – second tap of a double tap, resuming, still listening", now.timeIntervalSince(woke)))
+            recentResumes.append(now)
+            lastAutoResumeAt = now
+            requestResume(of: session)
+            return
+        }
         // No fights with Meta AI. The state does not say why the glasses paused, so these are guesses:
         if now < metaQuietUntil {
             logGesture("Pause while yielding to Meta AI – left alone (no resume, no listening)")
@@ -1079,6 +1294,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         if tapToTalk, worn, settled, now.timeIntervalSince(lastTapTalkAt) > 1.5 {
             lastTapTalkAt = now
             lastGestureAt = now
+            lastActivityAt = now
             // Test "Meta beeps only": do not resume now – the glasses listen while paused
             holdingPause = pausedListenTest && glassesSpeechEnabled && !pausedListenFailed
             logGesture(holdingPause ? "Tap (pause) → listen while paused (test)" : "Tap (pause) → listen")
@@ -1122,6 +1338,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             for attempt in 1...2 {
                 guard !Task.isCancelled, let self, self.deviceSession === session, session.state == .paused else { return }
                 self.logGesture("Resume requested (\(attempt)/2)")
+                self.lastResumeRequestAt = Date()
                 session.resume()
                 try? await Task.sleep(nanoseconds: attempt == 1 ? 350_000_000 : 1_500_000_000)
             }
@@ -1170,6 +1387,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
 
     private func sessionEnded() {
         if Date().timeIntervalSince(sessionStartedAt) > stableSessionDuration { sessionFailures = 0 }
+        // Idle policy: the glasses stopped a session that was paused (parked)
+        let lostWhilePaused = idlePolicy != .alwaysOn && sessionPaused
         idleStopTask?.cancel()
         idleStopTask = nil
         startTask?.cancel()
@@ -1178,7 +1397,29 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             ? (connectionStatus.isReady || connectionStatus == .connecting ? .standby : connectionStatus)
             : .disconnected
         teardown(status: status)
-        scheduleSessionRetry()
+        if lostWhilePaused { scheduleParkedReopen() } else { scheduleSessionRetry() }
+    }
+
+    /// Safety net: the glasses stopped a parked session. Do not reopen a started session in a loop –
+    /// reopen once, park it at once, and do that at most every `parkedReopenMinGap`.
+    private func scheduleParkedReopen() {
+        guard isArmed, !isSuspended, gesturesEnabled, !closedIdle, !parkedNotWorn, hingesOpen != false else { return }
+        guard sessionRetryTask == nil else { return }
+        let sinceLast = Date().timeIntervalSince(lastParkedReopenAt)
+        let wait = max(Double(sessionRetryDelay) / 1_000_000_000, parkedReopenMinGap - sinceLast)
+        logGesture("PARK lost – the glasses stopped the parked session. One reopen in \(Int(wait)) s, parked again at once (at most every \(Int(parkedReopenMinGap / 60)) min, no loop)")
+        sessionRetryTask = Task { [weak self] in
+            try? await Task.sleep(nanoseconds: UInt64(wait * 1_000_000_000))
+            guard !Task.isCancelled, let self else { return }
+            self.sessionRetryTask = nil
+            guard self.idlePolicy != .alwaysOn, self.deviceSession == nil else {
+                self.ensureGestureSession()
+                return
+            }
+            self.lastParkedReopenAt = Date()
+            self.parkSoonAfterOpen = true
+            self.ensureGestureSession()
+        }
     }
 
     private func gesturesEnabledChanged() {
@@ -1199,13 +1440,264 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         }
     }
 
+    // MARK: - Idle connection policy (v8.2)
+    //
+    // A started session costs the glasses about 12 %/h. `park`: about 10 s after the app went to rest the
+    // app removes speech and inputs and calls `pause()`. The glasses keep the link, and a single tap on the
+    // touchpad resumes the session by itself ("pauses or resumes the device session") – a `started` this app
+    // did not ask for is therefore the tap. `offWhenIdle` parks the same way and stops the session after
+    // `idleOffMinutes`. Everything here runs on the phone: nothing asks the glasses for anything.
+
+    private func idlePolicyChanged() {
+        logGesture("Idle connection: \(idlePolicy.rawValue)")
+        idleTask?.cancel()
+        idleTask = nil
+        if idlePolicy != .offWhenIdle, closedIdle {
+            closedIdle = false
+            ensureGestureSession(resetRetries: true)
+        }
+        guard let session = deviceSession else { return }
+        if idlePolicy == .alwaysOn {
+            endIdleBackgroundTime()
+            if idleParked, session.state == .paused {
+                logGesture("UNPARK app – \"Always on\" was chosen")
+                requestResume(of: session)
+            }
+        } else {
+            startIdleWatch(parkAfter: idleParkDelay)
+        }
+    }
+
+    /// The flow controller went to rest (answer finished, nothing heard, …): the idle clock starts now.
+    /// Takes a little background time so iOS does not suspend the app before the session is parked.
+    func appMayBeIdle() {
+        lastActivityAt = Date()
+        guard idlePolicy != .alwaysOn, gesturesEnabled, let session = deviceSession, session.state == .started else { return }
+        beginIdleBackgroundTime()
+        if idleTask == nil { startIdleWatch(parkAfter: idleParkDelay, keepActivity: true) }
+    }
+
+    /// Why the session must stay started right now (nil = idle)
+    private var idleBusyReason: String? {
+        if isListeningOnGlasses || holdingPause { return "listening" }
+        if camera != nil || startTask != nil || capturesInProgress > 0 || photoWaiter != nil { return "camera" }
+        if sessionTask != nil { return "session starting" }
+        if keepCameraForGestures { return "camera kept on (test)" }
+        if isAppBusy?() == true { return "app busy" }
+        return nil
+    }
+
+    /// Watch the idle time of the current session until it is parked (and, with `offWhenIdle`, closed)
+    private func startIdleWatch(parkAfter: TimeInterval, keepActivity: Bool = false) {
+        idleTask?.cancel()
+        idleTask = nil
+        guard idlePolicy != .alwaysOn, gesturesEnabled, deviceSession != nil else { return }
+        if !keepActivity { lastActivityAt = Date() }
+        idleParkAfter = parkAfter
+        idleParkAttempts = 0
+        beginIdleBackgroundTime()
+        idleTask = Task { [weak self] in
+            var wait = parkAfter
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: UInt64(max(0.5, wait) * 1_000_000_000))
+                guard !Task.isCancelled, let self else { return }
+                guard let next = self.idleTick() else {
+                    // A tick that tore the session down has already replaced or cleared the task
+                    if !Task.isCancelled { self.idleTask = nil }
+                    return
+                }
+                wait = next
+            }
+        }
+    }
+
+    /// One look at the idle state. Returns the seconds until the next look, nil when there is nothing left to do.
+    private func idleTick() -> TimeInterval? {
+        guard idlePolicy != .alwaysOn, gesturesEnabled, isArmed, let session = deviceSession else {
+            endIdleBackgroundTime()
+            return nil
+        }
+        let now = Date()
+        if idleBusyReason != nil {
+            lastActivityAt = now
+            idleParkAfter = idleParkDelay
+            return idleBusyPoll
+        }
+        let idleFor = now.timeIntervalSince(lastActivityAt)
+        let offAfter = TimeInterval(max(1, idleOffMinutes) * 60)
+        if idlePolicy == .offWhenIdle, idleFor >= offAfter {
+            closeForIdle(idleFor: idleFor)
+            return nil
+        }
+        switch session.state {
+        case .started:
+            guard idleFor >= idleParkAfter else { return idleParkAfter - idleFor }
+            // Never touch the glasses during a phone call or while Meta AI has them – look again later
+            if activePhoneCall(logFalse: false) != nil || now < metaQuietUntil { return idleBusyPoll }
+            if let asked = idlePauseRequestedAt, now.timeIntervalSince(asked) < idlePauseConfirmWindow { return 1 }
+            guard idleParkAttempts < maxIdleParkAttempts else {
+                idlePauseRequestedAt = nil
+                logGesture("PARK failed – the glasses did not confirm the pause after \(maxIdleParkAttempts) tries. The session stays started until the next question")
+                endIdleBackgroundTime()
+                return idlePolicy == .offWhenIdle ? max(1, offAfter - idleFor) : nil
+            }
+            requestIdlePark(of: session, idleFor: idleFor)
+            return idlePauseConfirmWindow
+        case .paused:
+            // Parked (or paused by the glasses): nothing to do but, with `offWhenIdle`, wait for the off time
+            endIdleBackgroundTime()
+            return idlePolicy == .offWhenIdle ? max(1, offAfter - idleFor) : nil
+        case .idle, .starting:
+            return idleBusyPoll
+        case .stopping, .stopped:
+            endIdleBackgroundTime()
+            return nil
+        }
+    }
+
+    /// Park: remove the beta capabilities, then pause. The order matters – removing them after the pause
+    /// fails (`sessionAlreadyStopped`), and they do not survive a pause anyway.
+    private func requestIdlePark(of session: DeviceSession, idleFor: TimeInterval) {
+        inputsAttachTask?.cancel()
+        inputsAttachTask = nil
+        detachInputs(from: session)
+        detachSpeech(from: session)
+        idleParkAttempts += 1
+        idlePauseRequestedAt = Date()
+        logGesture("PARK requested – idle \(Int(idleFor)) s, speech and inputs removed, pausing the session (try \(idleParkAttempts)/\(maxIdleParkAttempts))")
+        session.pause()
+    }
+
+    /// `offWhenIdle`: stop the session fully. It opens again on a don event or when the app is opened.
+    private func closeForIdle(idleFor: TimeInterval) {
+        closedIdle = true
+        logGesture("OFF idle – nothing for \(Int(idleFor / 60)) min, session closed. Put the glasses on again (off and on) or open the app to arm it")
+        cancelPendingWork()
+        teardown(status: isArmed ? .standby : .disconnected)
+    }
+
+    /// Catch up on the off time when the app was suspended while its timer should have fired
+    private func closeIfIdleTooLong() {
+        guard idlePolicy == .offWhenIdle, gesturesEnabled, deviceSession != nil, sessionTask == nil,
+              idleBusyReason == nil else { return }
+        let idleFor = Date().timeIntervalSince(lastActivityAt)
+        guard idleFor >= TimeInterval(max(1, idleOffMinutes) * 60) else { return }
+        closeForIdle(idleFor: idleFor)
+    }
+
+    /// Something asks for the session again (glasses put on, app opened): the idle clock restarts, and a
+    /// session that `offWhenIdle` closed opens again.
+    private func armFromIdle(reason: String) {
+        lastActivityAt = Date()
+        guard closedIdle else { return }
+        closedIdle = false
+        logGesture("ARM \(reason) – session opens\(idlePolicy == .offWhenIdle ? " for \(idleOffMinutes) min" : "")")
+        ensureGestureSession(resetRetries: true)
+    }
+
+    /// The glasses resumed the session and this app did not ask for it. With the idle policy that is the
+    /// single tap on the touchpad → listen. The state does not say why, so the same guards as for a pause
+    /// apply (phone call, Meta AI, not worn, rate limit). If it was not a tap and nothing is said, the idle
+    /// watch simply parks the session again.
+    private func handleGlassesResume(of session: DeviceSession, wasParked: Bool) {
+        guard gesturesEnabled, tapToTalk else { return }
+        let now = Date()
+        if let call = activePhoneCall() {
+            logGesture("UNPARK glasses – during a phone call (\(call)), not taken as a tap")
+            return
+        }
+        if now.timeIntervalSince(lastCallEndedAt) < callEndQuiet {
+            logGesture("UNPARK glasses – right after a phone call, not taken as a tap")
+            return
+        }
+        if now < metaQuietUntil {
+            logGesture("UNPARK glasses – while yielding to Meta AI, not taken as a tap")
+            return
+        }
+        let worn = !(lastDonState?.hasSuffix("doffed") ?? false)
+        let settled = now.timeIntervalSince(lastDonChangeAt) > 3
+        recentUnparks.removeAll { now.timeIntervalSince($0) > 60 }
+        guard worn, settled, now.timeIntervalSince(lastTapTalkAt) > 1.5, recentUnparks.count < 6 else {
+            logGesture("UNPARK glasses – not taken as a tap (worn \(worn), settled \(settled), \(recentUnparks.count) in the last minute)")
+            return
+        }
+        recentUnparks.append(now)
+        lastTapTalkAt = now
+        lastGestureAt = now
+        lastActivityAt = now
+        // A second pause right after this, with nothing said, is Meta AI or a cancel tap (see handleDevicePause)
+        lastAutoResumeAt = now
+        lastUnparkTapAt = now
+        logGesture("UNPARK tap – the glasses resumed the \(wasParked ? "parked" : "paused") session → listen")
+        onGesture?(.listen)
+    }
+
+    /// A photo (or anything else that needs a started session) while the session is parked: resume and wait
+    private func unparkForWork(_ session: DeviceSession) async -> Bool {
+        guard idleParked || idlePolicy != .alwaysOn, !holdingPause else { return false }
+        // Meta AI has the glasses, or a phone call runs: leave them alone
+        guard Date() >= metaQuietUntil, activePhoneCall(logFalse: false) == nil else { return false }
+        lastActivityAt = Date()
+        logGesture("UNPARK app – the session is needed (photo or question)")
+        requestResume(of: session)
+        let deadline = Date().addingTimeInterval(4)
+        while Date() < deadline, !Task.isCancelled, deviceSession === session {
+            // `sessionPaused` clears when our own state handler has seen the resume
+            if session.state == .started, !sessionPaused { return true }
+            if session.state == .stopping || session.state == .stopped { return false }
+            try? await Task.sleep(nanoseconds: pollInterval)
+        }
+        return deviceSession === session && session.state == .started && !sessionPaused
+    }
+
+    private func beginIdleBackgroundTime() {
+        guard idleBackgroundTask == .invalid else { return }
+        idleBackgroundTask = UIApplication.shared.beginBackgroundTask(withName: "glasses-idle-park") { [weak self] in
+            Task { @MainActor [weak self] in
+                guard let self else { return }
+                // iOS is about to suspend the app: park now rather than leave a started session behind
+                if self.idlePolicy != .alwaysOn, self.gesturesEnabled, let session = self.deviceSession,
+                   session.state == .started, self.idlePauseRequestedAt == nil, self.idleBusyReason == nil,
+                   Date() >= self.metaQuietUntil, self.activePhoneCall(logFalse: false) == nil {
+                    self.requestIdlePark(of: session, idleFor: Date().timeIntervalSince(self.lastActivityAt))
+                }
+                self.endIdleBackgroundTime()
+            }
+        }
+    }
+
+    private func endIdleBackgroundTime() {
+        guard idleBackgroundTask != .invalid else { return }
+        UIApplication.shared.endBackgroundTask(idleBackgroundTask)
+        idleBackgroundTask = .invalid
+    }
+
+    /// "started" / "parked" / "off" with the time it began – for the battery proof line and Settings
+    private func refreshConnectionState() {
+        let label: String
+        switch deviceSession?.state {
+        case .started?: label = "started"
+        case .paused?: label = "parked"
+        default: label = "off"
+        }
+        guard label != connState else { return }
+        connState = label
+        connSince = Date()
+        connectionSummary = "\(label) since \(Self.clockFormat.string(from: connSince))"
+    }
+
     // MARK: - Gestures (MWDATInputs, experimental)
 
     /// Attach inputs (again) – after a short pause, when the glasses are really there and no photo
     /// is being transferred. Attached too early, they fail silently once (`deviceDisconnected`).
     private func scheduleInputsAttach(to session: DeviceSession, waitForDevice: Bool) {
-        // Tap-only mode: no inputs at all
-        guard gesturesEnabled, buttonInputsEnabled, !inputsBlocked, inputsAttachTask == nil else { return }
+        // Tap-only mode: no inputs at all. Refused once in this run: not asked again (no log noise on every tap)
+        guard gesturesEnabled, inputsWanted, !inputsBlocked, !inputsDeniedThisRun, inputsAttachTask == nil else { return }
+        if !buttonInputsEnabled, !inputsEverActive, inputsAttachCount >= maxSilentInputsAttaches {
+            inputsDeniedThisRun = true
+            logGesture("Inputs never became active in \(inputsAttachCount) attaches – double tap is off for this run. The single tap still works")
+            return
+        }
         inputsAttachTask = Task { [weak self, inputsAttachDelay, pollInterval, deviceArrivalTimeout] in
             try? await Task.sleep(nanoseconds: inputsAttachDelay)
             if waitForDevice {
@@ -1220,14 +1712,15 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             }
             guard !Task.isCancelled, let self else { return }
             self.inputsAttachTask = nil
-            guard self.isArmed, self.gesturesEnabled, self.buttonInputsEnabled, self.deviceSession === session, session.state == .started else { return }
+            guard self.isArmed, self.gesturesEnabled, self.inputsWanted, self.deviceSession === session, session.state == .started else { return }
             self.detachInputs(from: session)
             self.attachInputs(to: session)
         }
     }
 
     private func attachInputs(to session: DeviceSession) {
-        guard inputs == nil, buttonInputsEnabled else { return }
+        guard inputs == nil, inputsWanted else { return }
+        let inputsConfig = self.inputsConfig
         if inputsRemovalPending {
             // Leftover capability from before the pause – release it now that the session runs again
             do {
@@ -1263,6 +1756,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         let sources = inputsConfig.sources.map { "\($0)" }.sorted().joined(separator: ",")
         logGesture("Inputs attached [\(sources)] state \(attached.state) · session \(session.state) · \(contextLabel)")
         inputs = attached
+        inputsAttachCount += 1
         inputsLeftInactive = false
         inputsActiveSince = nil
         eventsAtAttach = gestureEventCount
@@ -1289,7 +1783,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private func retryInputs(on session: DeviceSession) {
         guard !inputsBlocked, inputsAttachTask == nil else { return }
         guard inputsRetries < maxInputsRetries else {
-            gestureHint = "Glasses gestures are not responding – switch the glasses off and on"
+            // Double tap only: no warning in Settings – the single tap works without the inputs
+            if buttonInputsEnabled { gestureHint = "Glasses gestures are not responding – switch the glasses off and on" }
             logGesture("Inputs: gave up after \(maxInputsRetries) reattach tries")
             return
         }
@@ -1325,6 +1820,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         logGesture("Inputs state: \(state)")
         switch state {
         case .active:
+            inputsEverActive = true
             inputsActiveSince = Date()
             logGesture("Inputs ACTIVE – double-tap or press capture now (\(contextLabel))")
             inputsLeftInactive = true
@@ -1349,13 +1845,18 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         logGesture("Inputs error: \(error) – \(error.description)")
         switch error {
         case .permissionDenied:
+            // Not approved for this app (Wearables Developer Center) – cannot be requested at runtime
             inputsBlocked = true
+            inputsDeniedThisRun = true
             gesturesActive = false
-            gestureHint = "Gestures not enabled – is developer mode on in the Meta AI app?"
+            if buttonInputsEnabled { gestureHint = "Gestures not enabled – is developer mode on in the Meta AI app?" }
+            logGesture("Inputs not permitted for this app – double tap and buttons are off for this run. The single tap still works")
         case .capabilityUnavailable:
             inputsBlocked = true
+            inputsDeniedThisRun = true
             gesturesActive = false
-            gestureHint = "These glasses offer no gestures to apps"
+            if buttonInputsEnabled { gestureHint = "These glasses offer no gestures to apps" }
+            logGesture("Inputs not offered by these glasses – double tap and buttons are off for this run. The single tap still works")
         default:
             // Reattaching handles everything else (errors leave the capability attached)
             if let session = deviceSession { retryInputs(on: session) }
@@ -1372,7 +1873,12 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         switch event {
         case .select:
             // Double tap on the touchpad (single tap and hold stay with the system)
+            guard doubleTapListens else {
+                logGesture("Double tap ignored (\"Double tap = talk\" is off)")
+                break
+            }
             lastTapTalkAt = Date() // a pause that follows the same tap must not start listening twice
+            lastActivityAt = Date()
             onGesture?(.listen)
         case .capture(let pressType, _, _):
             // Short press = talk to Claude (Claude asks for a photo itself when needed).
@@ -1431,8 +1937,21 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         speechHeard = ""
         speechCommitted = ""
         speechAttachError = nil
+        speechKicked = false
+        speechRestarting = false
+        lastActivityAt = Date()
         let sessionLabel = deviceSession.map { "\($0.state)" } ?? "none"
         logGesture("Glasses speech: requested (session \(sessionLabel))")
+        // Watchdog: a recognizer that runs but delivers nothing for ~50 s is restarted once
+        speechStaleTask = Task { [weak self, speechStaleAfter] in
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: 5_000_000_000)
+                guard !Task.isCancelled, let self, self.speechListenID == id, self.isListeningOnGlasses else { return }
+                guard self.speechWatchdogEnabled, self.speechStarted, !self.speechKicked,
+                      Date().timeIntervalSince(self.speechFreshAt) >= speechStaleAfter else { continue }
+                self.restartGlassesRecognizer(reason: "no text for \(Int(speechStaleAfter)) s")
+            }
+        }
         speechWatchdog = Task { [weak self, speechMaxDuration] in
             try? await Task.sleep(nanoseconds: UInt64(noResultTimeout * 1_000_000_000))
             guard !Task.isCancelled, let self, self.speechListenID == id, self.isListeningOnGlasses else { return }
@@ -1446,7 +1965,14 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             self.deliverGlassesSpeech(self.speechHeard)
         }
         guard let session = deviceSession else {
+            armFromIdle(reason: "app")
             ensureGestureSession(resetRetries: true)
+            return
+        }
+        if idleParked, session.state == .paused {
+            // Asked from the app (mic button, follow-up) while parked: resume – speech starts with `started`
+            logGesture("UNPARK app – listening was requested")
+            requestResume(of: session)
             return
         }
         startGlassesSpeechIfWanted(on: session)
@@ -1467,6 +1993,29 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         speechWatchdog = nil
         speechFinalTask?.cancel()
         speechFinalTask = nil
+        speechStaleTask?.cancel()
+        speechStaleTask = nil
+        speechRestarting = false
+    }
+
+    /// Watchdog: stop() and, when the glasses confirm `stopped` (or after 0.7 s), start() again
+    private func restartGlassesRecognizer(reason: String) {
+        guard let speech, !speechRestarting else { return }
+        speechKicked = true
+        speechRestarting = true
+        speechFreshAt = Date()
+        logGesture("Glasses speech: watchdog – \(reason), stop() + start() once")
+        speech.stop()
+        let attachID = speechAttachID
+        let listenID = speechListenID
+        Task { [weak self] in
+            try? await Task.sleep(nanoseconds: 700_000_000)
+            guard let self, self.speechRestarting, self.speechAttachID == attachID, self.speechListenID == listenID,
+                  self.isListeningOnGlasses else { return }
+            self.speechRestarting = false
+            self.speechStarted = false
+            self.speech?.start()
+        }
     }
 
     private func startGlassesSpeechIfWanted(on session: DeviceSession) {
@@ -1496,7 +2045,13 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             if let speech {
                 if speech.state == .started {
                     speechStarted = true
-                    logGesture("Glasses speech: already listening")
+                    let silentFor = Date().timeIntervalSince(speechFreshAt)
+                    if speechWatchdogEnabled, !speechKicked, silentFor >= speechStaleAfter {
+                        // Left running from an earlier question and silent since: presumed dead
+                        restartGlassesRecognizer(reason: "recognizer has run silent for \(Int(silentFor)) s")
+                    } else {
+                        logGesture("Glasses speech: already listening")
+                    }
                 } else {
                     logGesture("Glasses speech: start requested (state \(speech.state), try \(attempt))")
                     speech.start()
@@ -1588,8 +2143,16 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     private func handleGlassesSpeechState(_ label: String, started: Bool, stopped: Bool, attachID: Int) {
         guard attachID == speechAttachID else { return }
         logGesture("Glasses speech: state \(label)")
+        if stopped, speechRestarting {
+            // The watchdog's own stop – start again at once, the question goes on
+            speechRestarting = false
+            speechStarted = false
+            speech?.start()
+            return
+        }
         if started {
             speechStarted = true
+            speechFreshAt = Date()
             if isListeningOnGlasses {
                 speechRan = true
                 logGesture("Glasses speech: started – speak now")
@@ -1624,7 +2187,9 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
     }
 
     private func handleGlassesTranscript(_ text: String, isFinal: Bool, attachID: Int) {
-        guard attachID == speechAttachID, isListeningOnGlasses else { return }
+        guard attachID == speechAttachID else { return }
+        speechFreshAt = Date() // the recognizer is alive
+        guard isListeningOnGlasses else { return }
         let trimmed = text.trimmingCharacters(in: .whitespacesAndNewlines)
         guard !trimmed.isEmpty else { return }
         // Earlier final parts stay: either the glasses send the whole text again, or only the new part
@@ -1786,6 +2351,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             + " · worn \(glassesWorn) · wear \(lastDonState ?? "?") · hinges \(hingesOpen.map { $0 ? "open" : "closed" } ?? "?")"
             + " · camera \(camera != nil ? "ON" : "off") · speech \(speech != nil ? "attached" : "no")"
             + " · inputs \(inputs != nil ? "attached" : "no") · listening \(isListeningOnGlasses)"
+            + " · idle \(idlePolicy.rawValue)\(idleParked ? " (parked)" : "")\(closedIdle ? " (off: idle)" : "") · conn \(connectionSummary)"
     }
     /// Photos being taken right now (camera start, exposure wait, retries) – the stream must stay on
     private var capturesInProgress = 0
@@ -1799,6 +2365,7 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             guard parkedNotWorn else { return }
             parkedNotWorn = false
             logGesture("Glasses worn again – session opens (was closed while not worn)")
+            armFromIdle(reason: "don")
             ensureGestureSession(resetRetries: true)
             return
         }
@@ -1829,6 +2396,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
                 lastDonChangeAt = Date()
                 logGesture("Wear state: \(don)")
                 if wasSet, don.hasSuffix("donned"), !don.hasSuffix("undonned"), gesturesEnabled {
+                    // `offWhenIdle`: putting the glasses on arms the session again – no phone needed
+                    armFromIdle(reason: "don")
                     reattachGestures(reason: "glasses put on")
                 }
             }
@@ -1838,7 +2407,15 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
             || (state.linkState == .connected && !hasActiveDevice)
         // Keep the last known level: a later state without a level must not wipe it
         let level: Int? = state.batteryLevel
-        if let level, level >= 0 { batteryLevel = level }
+        if let level, level >= 0 {
+            batteryLevel = level
+            // Battery proof: one line per level the glasses push (never asked for – no cost for the glasses)
+            if level != lastLoggedBattery {
+                lastLoggedBattery = level
+                logGesture("BATT \(level)% · conn \(connState) · since \(Self.clockFormat.string(from: connSince))"
+                    + " · speech \(speech != nil ? "y" : "n") · audio \(AudioSessionManager.shared.isActive ? "y" : "n")")
+            }
+        }
         if level == nil, !loggedMissingBattery {
             // Battery log showed "?": write once what the glasses really report
             loggedMissingBattery = true
@@ -1853,6 +2430,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         // The camera restarts at the next photo anyway – only the session for gestures comes back
         if returned { ensureGestureSession(resetRetries: true) }
         updateWorn()
+        // The off timer cannot run while iOS has the app suspended – every pushed state is a chance to catch up
+        closeIfIdleTooLong()
     }
 
     static func modelName(_ type: DeviceType) -> String {
@@ -1883,7 +2462,8 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .peakPowerShutdown: return "Glasses shut down due to a power spike – wait a moment."
         case .datAppOnTheGlassesUpdateRequired: return "Update needed on the glasses – the Meta AI app will open."
         case .insufficientSDKVersion: return "This app version is too old for the glasses – please update RayBan Claude."
-        case .dwaUnavailable, .dwaOutOfStuRange: return "Glasses software reports a problem – open the Meta AI app and update the glasses."
+        case .dwaUnavailable: return "Meta's app on the glasses isn't reachable"
+        case .dwaOutOfStuRange: return "Glasses software reports a problem – open the Meta AI app and update the glasses."
         default: return "Glasses session failed: \(error.localizedDescription)"
         }
     }
@@ -1901,6 +2481,21 @@ final class RayBanManager: NSObject, ObservableObject, FrameSource {
         case .videoStreamingError, .audioStreamingError: return "Video stream interrupted – reconnect."
         case .internalError: return "Internal SDK error – restart the app."
         default: return "Glasses error: \(error.localizedDescription)"
+        }
+    }
+}
+
+// MARK: - Phone calls (CallKit)
+
+extension RayBanManager: CXCallObserverDelegate {
+    nonisolated func callObserver(_ callObserver: CXCallObserver, callChanged call: CXCall) {
+        let id = call.uuid
+        let outgoing = call.isOutgoing
+        let connected = call.hasConnected
+        let ended = call.hasEnded
+        let onHold = call.isOnHold
+        Task { @MainActor [weak self] in
+            self?.callChanged(id: id, outgoing: outgoing, connected: connected, ended: ended, onHold: onHold)
         }
     }
 }
