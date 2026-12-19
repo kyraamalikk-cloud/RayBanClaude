@@ -22,6 +22,27 @@ enum ConnectionMode: String, Codable, CaseIterable, Identifiable {
     var usesPC: Bool { self != .direct }
 }
 
+/// What happens to the glasses session while nobody talks to Claude (v8.2).
+/// A started session costs the glasses about 12 % battery per hour, so it is only held while it is used.
+enum IdleConnection: String, Codable, CaseIterable, Identifiable {
+    /// Pause the session about 10 s after the answer. A tap on the touchpad resumes it → listen.
+    case park
+    /// Like `park`, and stop the session fully after some minutes. Putting the glasses on (or opening the app) arms it again.
+    case offWhenIdle
+    /// Keep a started session all the time (behaviour up to v8.1)
+    case alwaysOn
+
+    var id: String { rawValue }
+
+    var label: String {
+        switch self {
+        case .park: return "Park (tap wakes it)"
+        case .offWhenIdle: return "Off when idle"
+        case .alwaysOn: return "Always on"
+        }
+    }
+}
+
 struct ClaudeConfig: Codable, Equatable {
     var gatewayHost: String = ""
     /// PC address for when you are away (Tailscale) – the app tries it when the home Wi-Fi is not available
@@ -79,6 +100,17 @@ struct ClaudeConfig: Codable, Equatable {
     var releaseGlassesAudio: Bool = true
     /// Close the glasses session 30 s after they are taken off; open it again when they are put on
     var closeSessionWhenNotWorn: Bool = true
+    /// Glasses session while idle: park (default), off after some minutes, or always on
+    var idleConnection: IdleConnection = .park
+    /// `offWhenIdle`: stop the session after this many minutes without activity
+    var idleOffMinutes: Int = 3
+    /// Double tap on the touchpad (MWDATInputs `.select`) = listen. Attaches the touchpad inputs only –
+    /// the capture button stays with Meta AI.
+    var glassesDoubleTap: Bool = true
+    /// Restart the glasses' speech recognizer once when it stays silent for about 50 s (Meta known issue)
+    var speechWatchdog: Bool = true
+    /// "What time is it", "what's the date", "can you hear me" are answered on the iPhone, without Claude
+    var instantAnswers: Bool = true
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -108,6 +140,7 @@ struct ClaudeConfig: Codable, Equatable {
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
         case glassesGestures, glassesTapToTalk, glassesKeepCamera, glassesSpeech, glassesButtons, glassesPausedListen
         case tapStopsAnswer, thinkingKeepAlive, releaseGlassesAudio, closeSessionWhenNotWorn
+        case idleConnection, idleOffMinutes, glassesDoubleTap, speechWatchdog, instantAnswers
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
@@ -217,5 +250,12 @@ extension ClaudeConfig {
         thinkingKeepAlive = try c.decodeIfPresent(Bool.self, forKey: .thinkingKeepAlive) ?? defaults.thinkingKeepAlive
         releaseGlassesAudio = try c.decodeIfPresent(Bool.self, forKey: .releaseGlassesAudio) ?? defaults.releaseGlassesAudio
         closeSessionWhenNotWorn = try c.decodeIfPresent(Bool.self, forKey: .closeSessionWhenNotWorn) ?? defaults.closeSessionWhenNotWorn
+        // `try?`: an unknown value (from a newer build) must not throw away the whole configuration
+        idleConnection = (try? c.decodeIfPresent(IdleConnection.self, forKey: .idleConnection)) ?? defaults.idleConnection
+        let minutes = try c.decodeIfPresent(Int.self, forKey: .idleOffMinutes) ?? defaults.idleOffMinutes
+        idleOffMinutes = min(max(minutes, 1), 30)
+        glassesDoubleTap = try c.decodeIfPresent(Bool.self, forKey: .glassesDoubleTap) ?? defaults.glassesDoubleTap
+        speechWatchdog = try c.decodeIfPresent(Bool.self, forKey: .speechWatchdog) ?? defaults.speechWatchdog
+        instantAnswers = try c.decodeIfPresent(Bool.self, forKey: .instantAnswers) ?? defaults.instantAnswers
     }
 }
