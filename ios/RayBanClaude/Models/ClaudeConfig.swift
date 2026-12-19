@@ -126,6 +126,9 @@ struct ClaudeConfig: Codable, Equatable {
     /// v8.3: ignore a play key within 4 s after the glasses were put on or the audio route changed
     /// (the glasses and car radios send "play" by themselves then)
     var ignoreAutoPlayAfterDon: Bool = true
+    /// v8.4 "Beep when listening": a short soft tone when the glasses really listen (about 1.5 s after the
+    /// tap) – speak after it, otherwise the first words are lost
+    var listenBeep: Bool = true
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -156,7 +159,7 @@ struct ClaudeConfig: Codable, Equatable {
         case glassesGestures, glassesTapToTalk, glassesKeepCamera, glassesSpeech, glassesButtons, glassesPausedListen
         case tapStopsAnswer, thinkingKeepAlive, releaseGlassesAudio, closeSessionWhenNotWorn
         case idleConnection, idleOffMinutes, glassesDoubleTap, speechWatchdog, instantAnswers
-        case mediaTapTrigger, mediaNextPhoto, siriTrigger, ignoreAutoPlayAfterDon
+        case mediaTapTrigger, mediaNextPhoto, siriTrigger, ignoreAutoPlayAfterDon, listenBeep
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
@@ -287,5 +290,6 @@ extension ClaudeConfig {
         mediaNextPhoto = try c.decodeIfPresent(Bool.self, forKey: .mediaNextPhoto) ?? defaults.mediaNextPhoto
         siriTrigger = try c.decodeIfPresent(Bool.self, forKey: .siriTrigger) ?? defaults.siriTrigger
         ignoreAutoPlayAfterDon = try c.decodeIfPresent(Bool.self, forKey: .ignoreAutoPlayAfterDon) ?? defaults.ignoreAutoPlayAfterDon
+        listenBeep = try c.decodeIfPresent(Bool.self, forKey: .listenBeep) ?? defaults.listenBeep
     }
 }
