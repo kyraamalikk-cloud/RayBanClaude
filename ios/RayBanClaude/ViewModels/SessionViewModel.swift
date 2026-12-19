@@ -141,6 +141,27 @@ final class SessionViewModel: ObservableObject {
     private var triggerInFlight = false
     /// When the current trigger arrived – for the "speak now" timing line
     private var triggerBeganAt: Date?
+    /// v8.4: the ready beep was already played for the current glasses listen (once per listen)
+    private var beepedForListen = false
+
+    /// v8.4: the times of one question, for the `TIMING` line
+    private struct QuestionTiming {
+        var source: String
+        /// Tap / Siri / session tap (nil for a follow-up: nobody tapped)
+        var tapAt: Date?
+        /// The glasses' recognizer reported `started`
+        var listenAt: Date?
+        /// The finished sentence arrived here
+        var speechEndAt: Date?
+        /// The question went out to the PC / the API
+        var sentAt: Date?
+        /// The answer arrived on the phone
+        var replyAt: Date?
+        var instant = false
+    }
+    private var timing: QuestionTiming?
+    /// The audio that starts next is a short note ("Checking that now.", an error), not the answer
+    private var timingSkipsNextAudio = false
 
     init(config: ClaudeConfig = ClaudeConfig.load()) {
         self.config = config
@@ -162,6 +183,12 @@ final class SessionViewModel: ObservableObject {
             startBatteryLog()
             // Once per process start: was the app opened by the user or woken by iOS in the background?
             rayBanManager.logGesture(LaunchInfo.summary ?? "LAUNCH build \(Self.buildNumber) · launch details not recorded")
+            #if DEBUG
+            // Instant answers: the phrase table against the matcher (Models/InstantAnswer.swift)
+            let failures = InstantAnswer.selfCheckFailures()
+            rayBanManager.logGesture(failures.isEmpty ? "Instant answers self-check OK (\(InstantAnswer.cases.count) phrases)"
+                                     : "Instant answers self-check FAILED: \(failures.joined(separator: "; "))")
+            #endif
         }
     }
 
@@ -268,10 +295,44 @@ final class SessionViewModel: ObservableObject {
         rayBanManager.onSessionClosedIdle = { [weak self] in self?.restMediaTrigger(reason: "session closed") }
         // "Speak now": the glasses beep by themselves on a session tap, but not on a media key tap
         rayBanManager.onGlassesSpeechStarted = { [weak self] in
-            guard let self, let began = self.triggerBeganAt else { return }
-            self.triggerBeganAt = nil
-            self.rayBanManager.logGesture("TRIGGER listen \(Int(Date().timeIntervalSince(began) * 1000)) ms – the glasses listen, speak now")
-            AudioServicesPlaySystemSound(1113)
+            guard let self else { return }
+            let startedAt = Date()
+            if self.timing?.listenAt == nil { self.timing?.listenAt = startedAt }
+            if let began = self.triggerBeganAt {
+                self.triggerBeganAt = nil
+                self.rayBanManager.logGesture("TRIGGER listen \(Int(startedAt.timeIntervalSince(began) * 1000)) ms – the glasses listen, speak now")
+            }
+            // "Speak now" – once per listen (the recognizer starts again after a pause in the sentence)
+            guard self.config.listenBeep, !self.beepedForListen, self.state == .listening else { return }
+            self.beepedForListen = true
+            ReadyBeep.shared.play(speechStartedAt: startedAt, callActive: self.rayBanManager.phoneCallActive)
+        }
+        ReadyBeep.shared.log = { [weak self] line in
+            if let self { self.rayBanManager.logGesture(line) } else { DiagLog.shared.log(line) }
+        }
+        // Timing: the answer's audio really plays now
+        speechManager.onAudioStarted = { [weak self] in self?.logTiming() }
+    }
+
+    /// One line per question: where the seconds went. "–" = that step did not happen or is not known.
+    private func logTiming() {
+        if timingSkipsNextAudio {
+            timingSkipsNextAudio = false
+            return
+        }
+        guard let t = timing, t.speechEndAt != nil || t.replyAt != nil else { return }
+        timing = nil
+        let now = Date()
+        func ms(_ from: Date?, _ to: Date?) -> String {
+            guard let from, let to else { return "–" }
+            return "\(max(0, Int(to.timeIntervalSince(from) * 1000))) ms"
+        }
+        let total = ms(t.tapAt ?? t.speechEndAt, now)
+        if t.instant {
+            rayBanManager.logGesture("TIMING tap→listen \(ms(t.tapAt, t.listenAt)) · instant · speech end→audio \(ms(t.speechEndAt, now)) · total \(total) (\(t.source))")
+        } else {
+            rayBanManager.logGesture("TIMING tap→listen \(ms(t.tapAt, t.listenAt)) · speech end→sent \(ms(t.speechEndAt, t.sentAt))"
+                + " · sent→reply \(ms(t.sentAt, t.replyAt)) · reply→audio \(ms(t.replyAt, now)) · total \(total) (\(t.source))")
         }
     }
 
@@ -368,6 +429,11 @@ final class SessionViewModel: ObservableObject {
             }
             return .started
         }
+        timing = QuestionTiming(source: source.rawValue, tapAt: began)
+        // Ready beep: get the audio path up now, before the glasses session and the recognizer start
+        if config.listenBeep, !photo, usesGlassesSpeech {
+            ReadyBeep.shared.prewarm(callActive: rayBanManager.phoneCallActive)
+        }
         triggerInFlight = true
         let opened = await rayBanManager.openForTrigger(source: source.rawValue)
         triggerInFlight = false
@@ -375,13 +441,16 @@ final class SessionViewModel: ObservableObject {
         guard opened.ok else {
             let reason = opened.reason ?? "glasses session did not start"
             errorMessage = reason
+            timing = nil
             // Say it: with the glasses on, a message on the screen is silence. Goes to the glasses if they
             // still play sound, otherwise to the iPhone speaker. Now Playing goes back to "paused" when the
             // note is spoken (goIdle → audio release).
             if !speechManager.isSpeaking, state != .listening {
+                timingSkipsNextAudio = true
                 speak("I can't reach the glasses. Please try again.", audioPath: nil)
                 speakingNote = true
             } else {
+                ReadyBeep.shared.finish()
                 MediaTapTrigger.shared.setPlaying(false)
             }
             return .failed(reason)
@@ -467,8 +536,10 @@ final class SessionViewModel: ObservableObject {
             Task { await self?.handleUserSpeech(text) }
         }
         rayBanManager.onGlassesSpeechEnded = { [weak self] reason, recognizerRan in
+            ReadyBeep.shared.finish()
             guard let self, self.state == .listening else { return }
             self.currentTranscription = ""
+            self.timing = nil
             if self.glassesListenIsFollowUp || recognizerRan {
                 // Nothing said (after the answer, or after a tap by mistake) – back to rest. The glasses
                 // did listen, so the iPhone mic would not hear more: it stays closed.
@@ -1055,6 +1126,9 @@ final class SessionViewModel: ObservableObject {
         glassesListenIsFollowUp = followUp
         state = .listening
         errorMessage = nil
+        beepedForListen = false
+        if followUp || timing == nil || timing?.speechEndAt != nil { timing = QuestionTiming(source: followUp ? "follow-up" : "app") }
+        if config.listenBeep { ReadyBeep.shared.prewarm(callActive: rayBanManager.phoneCallActive) }
         rayBanManager.listenOnGlasses(noResultTimeout: followUp ? followUpTimeout : glassesSpeechTimeout)
     }
 
@@ -1102,6 +1176,7 @@ final class SessionViewModel: ObservableObject {
             // No app tone here: the glasses already beep on the tap (their own pause sound) – one
             // signal for "talk now". The app plays its tone when it has the question (handleUserSpeech).
             logBattery(onlyIfDue: true)
+            timing = QuestionTiming(source: "session tap", tapAt: Date())
             if usesGlassesSpeech {
                 startGlassesListening(followUp: false)
             } else {
@@ -1141,6 +1216,10 @@ final class SessionViewModel: ObservableObject {
         // "Got it" tone: the question is in, Claude is working on it (like Meta AI). Not when the glasses'
         // own resume beep already said so (test "Meta beeps only") – one signal is enough.
         if !rayBanManager.takeResumeBeepAsGotIt() { AudioServicesPlaySystemSound(1114) }
+        ReadyBeep.shared.finish()
+        // Timing: the sentence is in. A question with no tap before it (wake word, typed, iPhone mic) starts here.
+        if timing == nil || timing?.speechEndAt != nil { timing = QuestionTiming(source: "voice") }
+        timing?.speechEndAt = Date()
         // Open approval or follow-up question? Then "yes"/"no" is the answer to it.
         if let request = pendingPermission, let allow = Self.interpretYesNo(text) {
             await answerPermission(request, allow: allow)
@@ -1158,6 +1237,7 @@ final class SessionViewModel: ObservableObject {
             transcript.append(TranscriptMessage(role: .user, text: text))
             transcript.append(TranscriptMessage(role: .assistant, text: answer))
             currentTranscription = ""
+            timing?.instant = true
             speak(answer, audioPath: nil)
             return
         }
@@ -1207,6 +1287,7 @@ final class SessionViewModel: ObservableObject {
         // Like Meta AI: photo only if the question needs one – otherwise the camera stays off
         let image = VisionIntent.needsImage(text) ? await photoForQuestion() : nil
 
+        timing?.sentAt = Date()
         if currentRoute == .direct {
             await sendDirect(text: text, image: image)
         } else if viaChannel {
@@ -1288,6 +1369,7 @@ final class SessionViewModel: ObservableObject {
             }
             transcript.append(TranscriptMessage(role: .assistant, text: answer.text, toolCalls: answer.toolsUsed))
             finishProcessing()
+            timing?.replyAt = Date()
             speak(answer.text, audioPath: nil)
         } catch {
             errorMessage = error.localizedDescription
@@ -1352,6 +1434,7 @@ final class SessionViewModel: ObservableObject {
             let response = try await bridge.chatREST(text: prefix + text, images: image.map { [$0] } ?? [])
             transcript.append(TranscriptMessage(role: .assistant, text: response.text, toolCalls: response.tool_calls.map(\.name)))
             finishProcessing()
+            timing?.replyAt = Date()
             speak(response.text, audioPath: nil)
         } catch {
             errorMessage = error.localizedDescription
@@ -1366,11 +1449,14 @@ final class SessionViewModel: ObservableObject {
             transcript.append(TranscriptMessage(role: .system, text: "… \(reply.text)"))
             armWatchdog(replyTimeout: true)
             guard state != .listening, !speechManager.isSpeaking else { return }
+            timingSkipsNextAudio = true
             speak(reply.text, audioPath: reply.audioPath, audioData: reply.audioData)
             speakingNote = true
             return
         }
         transcript.append(TranscriptMessage(id: reply.id, role: .assistant, text: reply.text, attachments: reply.attachments))
+        timing?.replyAt = Date()
+        timingSkipsNextAudio = false
         finishProcessing()
         if reply.redelivered, state == .listening {
             // An answer that could not be delivered earlier arrives while he is asking something new:
@@ -1393,6 +1479,7 @@ final class SessionViewModel: ObservableObject {
         speechManager.stopListening()
         rayBanManager.cancelGlassesListen()
         rayBanManager.stopCameraForSpeech()
+        ReadyBeep.shared.handOver() // the voice takes the audio session now
         audioReleaseTask?.cancel()
         state = .speaking
         speakingNote = false
@@ -1449,6 +1536,8 @@ final class SessionViewModel: ObservableObject {
             if state != .listening, !speechManager.isSpeaking { goIdle() }
             return
         }
+        timing = nil
+        timingSkipsNextAudio = true
         speak(text, audioPath: nil)
         speakingNote = true
     }
@@ -1584,57 +1673,5 @@ final class SessionViewModel: ObservableObject {
         lastGatewayMode = nil
         gatewayMemorySent = false
         errorMessage = nil
-    }
-}
-
-// MARK: - Instant answers (v8.2)
-
-/// Questions the iPhone answers by itself. Only when the whole sentence is one of them – "what time is
-/// it in Tokyo" still goes to Claude.
-enum InstantAnswer {
-    private static let timeQuestions: Set<String> = [
-        "what time is it", "whats the time", "what is the time", "tell me the time", "can you tell me the time",
-        "whats the current time", "what is the current time", "current time", "do you know what time it is",
-    ]
-    private static let dateQuestions: Set<String> = [
-        "whats the date", "what is the date", "whats todays date", "what is todays date", "what date is it",
-        "tell me the date", "what day is it", "what day is", "whats the day", "what is the day", "which day is it",
-        "what day of the week is it",
-    ]
-    private static let hearQuestions: Set<String> = [
-        "can you hear me", "do you hear me", "hello can you hear me", "test can you hear me",
-        "testing can you hear me", "are you there", "hello are you there", "are you listening",
-    ]
-    /// Filler words at the start and the end that do not change the question
-    private static let leadWords: Set<String> = ["hey", "hi", "ok", "okay", "claude", "so", "and", "please", "um", "uh"]
-    private static let trailWords: Set<String> = ["please", "now", "right", "today", "claude", "currently", "thanks"]
-
-    static func reply(to text: String, language: String, now: Date = Date()) -> String? {
-        let question = normalize(text)
-        guard !question.isEmpty else { return nil }
-        if hearQuestions.contains(question) { return "Yes, I can hear you." }
-        let isTime = timeQuestions.contains(question)
-        guard isTime || dateQuestions.contains(question) else { return nil }
-        let formatter = DateFormatter()
-        formatter.locale = Locale(identifier: language.hasPrefix("en") ? language.replacingOccurrences(of: "-", with: "_") : "en_US")
-        if isTime {
-            formatter.dateStyle = .none
-            formatter.timeStyle = .short
-        } else {
-            formatter.setLocalizedDateFormatFromTemplate("EEEEMMMMd")
-        }
-        return "It's \(formatter.string(from: now))."
-    }
-
-    /// Lower case, no punctuation, no filler words at either end: "Hey Claude, what's the time now?" → "whats the time"
-    static func normalize(_ text: String) -> String {
-        var words = text.lowercased()
-            .replacingOccurrences(of: "'", with: "")
-            .replacingOccurrences(of: "\u{2019}", with: "")
-            .components(separatedBy: CharacterSet.alphanumerics.inverted)
-            .filter { !$0.isEmpty }
-        while let first = words.first, leadWords.contains(first) { words.removeFirst() }
-        while let last = words.last, trailWords.contains(last) { words.removeLast() }
-        return words.joined(separator: " ")
     }
 }
