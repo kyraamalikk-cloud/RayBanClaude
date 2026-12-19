@@ -14,7 +14,9 @@ configFiles:
 packages:
   meta-wearables-dat-ios:
     url: https://github.com/facebook/meta-wearables-dat-ios
-    from: "1.0.1"        # officially supports Ray-Ban Meta Gen 1 and Gen 2
+    # Pinned (v8.2): `from: "1.0.1"` would now resolve to 1.2.0 (17 Dec), which the app was never tested
+    # against. All SDK symbols in use were checked against the 1.1.1 Swift interface.
+    exactVersion: "1.1.1"
 
 targets:
   RayBanClaude:
@@ -39,8 +41,8 @@ targets:
         GENERATE_INFOPLIST_FILE: NO
         PRODUCT_BUNDLE_IDENTIFIER: $(RAYBANCLAUDE_BUNDLE_ID)
         PRODUCT_NAME: RayBanClaude
-        MARKETING_VERSION: "2.1.0"
-        CURRENT_PROJECT_VERSION: "12"
+        MARKETING_VERSION: "8.2"
+        CURRENT_PROJECT_VERSION: "13"
         SWIFT_VERSION: "5.0"
         TARGETED_DEVICE_FAMILY: "1"
         ASSETCATALOG_COMPILER_APPICON_NAME: AppIcon
