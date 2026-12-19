@@ -28,6 +28,7 @@ struct SettingsView: View {
                 Group {
                     cameraSection
                     rayBanSection
+                    triggerSection
                     gesturesSection
                     speechSection
                     handsFreeSection
@@ -321,6 +322,31 @@ struct SettingsView: View {
         }
     }
 
+    /// v8.3: how Claude starts and what the glasses link does while idle
+    private var triggerSection: some View {
+        Section {
+            Picker("Battery saver: connection when idle", selection: $viewModel.config.idleConnection) {
+                ForEach(IdleConnection.allCases) { Text($0.label).tag($0) }
+            }
+            if viewModel.config.idleConnection == .offWhenIdle {
+                Stepper("Switch off after \(viewModel.config.idleOffMinutes) min idle",
+                        value: $viewModel.config.idleOffMinutes, in: 1...30)
+            }
+            LabeledContent("Connection now", value: rayBanManager.connectionSummary)
+            Toggle("Tap = Claude (media key)", isOn: $viewModel.config.mediaTapTrigger)
+            if viewModel.config.mediaTapTrigger {
+                Toggle("Double tap = photo + question", isOn: $viewModel.config.mediaNextPhoto)
+                Toggle("Ignore auto-play after put-on", isOn: $viewModel.config.ignoreAutoPlayAfterDon)
+                LabeledContent("Tap trigger", value: MediaTapTrigger.shared.summary)
+            }
+            Toggle("Siri / Action Button trigger", isOn: $viewModel.config.siriTrigger)
+        } header: {
+            Text("Start Claude")
+        } footer: {
+            Text("\"Off until tap\" keeps no link to the glasses while idle – the best battery life. Tap the touchpad once: with no link open the tap is a play key, iOS gives it to this app and Claude listens. The link closes about 10 s after the answer. While music plays, the tap controls the music as usual; after music, say \"Hey Siri, ask Claude with RayBan Claude\" (or use the Action Button with the \"Ask Claude\" shortcut) and the tap is back after the answer. The wake word \"Hey Claude\" does not listen in this mode. Meta AI, photos and videos work as always.")
+        }
+    }
+
     private var gesturesSection: some View {
         Section {
             Toggle("Gestures (experimental)", isOn: $viewModel.config.glassesGestures)
@@ -369,14 +395,7 @@ struct SettingsView: View {
     /// v8.2: what the glasses session does while nobody talks to Claude
     @ViewBuilder
     private var idleConnectionSettings: some View {
-        Picker("Battery saver: connection when idle", selection: $viewModel.config.idleConnection) {
-            ForEach(IdleConnection.allCases) { Text($0.label).tag($0) }
-        }
-        if viewModel.config.idleConnection == .offWhenIdle {
-            Stepper("Switch off after \(viewModel.config.idleOffMinutes) min idle",
-                    value: $viewModel.config.idleOffMinutes, in: 1...30)
-        }
-        LabeledContent("Connection now", value: rayBanManager.connectionSummary)
+        // v8.3: the idle connection picker and "Connection now" moved up to "Start Claude"
         Toggle("Double tap = talk", isOn: $viewModel.config.glassesDoubleTap)
         Toggle("Restart silent glasses speech (watchdog)", isOn: $viewModel.config.speechWatchdog)
     }
@@ -419,7 +438,9 @@ struct SettingsView: View {
         } header: {
             Text("Hands-free")
         } footer: {
-            Text(viewModel.config.wakeWordEnabled
+            Text(viewModel.config.idleConnection == .offUntilTrigger && viewModel.activeFrameSource == .rayBan
+                 ? "With \"Off until tap\" the wake word does not listen (an open microphone keeps the glasses in call mode). Tap the glasses or use Siri."
+                 : viewModel.config.wakeWordEnabled
                  ? "Say \"Hey Claude\" or \"Claudi\", then your question. Recognition runs only on the iPhone. The orange microphone dot shows it is listening."
                  : "With the wake word off, tap the mic to talk.")
         }
