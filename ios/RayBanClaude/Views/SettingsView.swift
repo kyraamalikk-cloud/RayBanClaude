@@ -339,9 +339,10 @@ struct SettingsView: View {
                 Toggle("Stay awake while Claude thinks", isOn: $viewModel.config.thinkingKeepAlive)
                 Toggle("Battery saver: free glasses audio when idle", isOn: $viewModel.config.releaseGlassesAudio)
                 Toggle("Battery saver: close session when glasses are off", isOn: $viewModel.config.closeSessionWhenNotWorn)
+                idleConnectionSettings
                 Toggle("Use buttons (double-tap/capture)", isOn: $viewModel.config.glassesButtons)
                 Toggle("Test: keep glasses camera on", isOn: $viewModel.config.glassesKeepCamera)
-                Button("Reconnect gestures") { rayBanManager.reattachGestures(reason: "button") }
+                Button("Reconnect gestures") { rayBanManager.reattachGestures(reason: "button", manual: true) }
                 Button("Copy diagnostics (gesture log + SDK log)") {
                     let gestures = rayBanManager.gestureLog.reversed().joined(separator: "\n")
                     Task {
@@ -361,8 +362,23 @@ struct SettingsView: View {
                 }
             }
         } footer: {
-            Text("Tap the touchpad once (or double-tap, or short-press the capture button) to talk. Double-press the capture button and Claude describes what you see. The log shows what the glasses send. No glasses gesture? Open raybanclaude://listen from the iPhone Action Button or a Shortcut.")
+            Text("Tap the touchpad once (or double-tap, or short-press the capture button) to talk. Double-press the capture button and Claude describes what you see. The log shows what the glasses send. No glasses gesture? Open raybanclaude://listen from the iPhone Action Button or a Shortcut.\n\nConnection when idle: \"Park\" pauses the glasses link about 10 s after an answer and a tap wakes it. \"Off when idle\" also switches it off after the set minutes; take the glasses off and put them on (or open the app) to arm it again. \"Always on\" keeps the link up and costs the glasses about 12 % battery per hour.")
         }
+    }
+
+    /// v8.2: what the glasses session does while nobody talks to Claude
+    @ViewBuilder
+    private var idleConnectionSettings: some View {
+        Picker("Battery saver: connection when idle", selection: $viewModel.config.idleConnection) {
+            ForEach(IdleConnection.allCases) { Text($0.label).tag($0) }
+        }
+        if viewModel.config.idleConnection == .offWhenIdle {
+            Stepper("Switch off after \(viewModel.config.idleOffMinutes) min idle",
+                    value: $viewModel.config.idleOffMinutes, in: 1...30)
+        }
+        LabeledContent("Connection now", value: rayBanManager.connectionSummary)
+        Toggle("Double tap = talk", isOn: $viewModel.config.glassesDoubleTap)
+        Toggle("Restart silent glasses speech (watchdog)", isOn: $viewModel.config.speechWatchdog)
     }
 
     private func batteryIcon(_ level: Int) -> String {
@@ -397,6 +413,7 @@ struct SettingsView: View {
         Section {
             Toggle("Wake word \"Hey Claude\"", isOn: $viewModel.config.wakeWordEnabled)
             Toggle("Keep listening after an answer", isOn: $viewModel.config.autoListen)
+            Toggle("Instant answers (time, date, \"can you hear me\")", isOn: $viewModel.config.instantAnswers)
             Toggle("Listen when the iPhone is locked", isOn: $viewModel.config.listenWhenLocked)
             Toggle("Keep the display on", isOn: $viewModel.config.keepScreenOn)
         } header: {

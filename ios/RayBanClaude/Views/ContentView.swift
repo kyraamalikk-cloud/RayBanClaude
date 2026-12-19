@@ -181,6 +181,8 @@ struct ContentView: View {
         } else {
             viewModel.errorMessage = "Microphone/speech recognition not allowed – enable it in iOS Settings"
         }
+        // Timers set later from the glasses need notifications – ask now, while the app is open
+        await viewModel.phoneActions.requestNotificationPermissionIfNeeded()
     }
 
     // MARK: - Camera
