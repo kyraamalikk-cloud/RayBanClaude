@@ -22,9 +22,13 @@ enum ConnectionMode: String, Codable, CaseIterable, Identifiable {
     var usesPC: Bool { self != .direct }
 }
 
-/// What happens to the glasses session while nobody talks to Claude (v8.2).
+/// What happens to the glasses session while nobody talks to Claude (v8.2, `offUntilTrigger` v8.3).
 /// A started session costs the glasses about 12 % battery per hour, so it is only held while it is used.
 enum IdleConnection: String, Codable, CaseIterable, Identifiable {
+    /// v8.3: no glasses session and no audio while idle. A trigger from outside (the touchpad tap that
+    /// arrives as a media key, Siri, the Action Button, the mic button) opens the session for one
+    /// question; it is stopped about 10 s after the answer. A paused session costs as much as a started one.
+    case offUntilTrigger
     /// Pause the session about 10 s after the answer. A tap on the touchpad resumes it → listen.
     case park
     /// Like `park`, and stop the session fully after some minutes. Putting the glasses on (or opening the app) arms it again.
@@ -36,6 +40,7 @@ enum IdleConnection: String, Codable, CaseIterable, Identifiable {
 
     var label: String {
         switch self {
+        case .offUntilTrigger: return "Off until tap (best battery)"
         case .park: return "Park (tap wakes it)"
         case .offWhenIdle: return "Off when idle"
         case .alwaysOn: return "Always on"
@@ -100,8 +105,8 @@ struct ClaudeConfig: Codable, Equatable {
     var releaseGlassesAudio: Bool = true
     /// Close the glasses session 30 s after they are taken off; open it again when they are put on
     var closeSessionWhenNotWorn: Bool = true
-    /// Glasses session while idle: park (default), off after some minutes, or always on
-    var idleConnection: IdleConnection = .park
+    /// Glasses session while idle: off until a trigger (default since v8.3), park, off after some minutes, or always on
+    var idleConnection: IdleConnection = .offUntilTrigger
     /// `offWhenIdle`: stop the session after this many minutes without activity
     var idleOffMinutes: Int = 3
     /// Double tap on the touchpad (MWDATInputs `.select`) = listen. Attaches the touchpad inputs only –
@@ -111,6 +116,16 @@ struct ClaudeConfig: Codable, Equatable {
     var speechWatchdog: Bool = true
     /// "What time is it", "what's the date", "can you hear me" are answered on the iPhone, without Claude
     var instantAnswers: Bool = true
+    /// v8.3 "Tap = Claude (media key)": with no glasses session the touchpad tap is a play/pause media key.
+    /// The app holds "Now Playing" (paused, silent), so iOS hands the tap to it and Claude starts.
+    var mediaTapTrigger: Bool = true
+    /// v8.3: double tap (next track media key) = photo and "What do you see?"
+    var mediaNextPhoto: Bool = true
+    /// v8.3: "Ask Claude" for Siri, the Action Button and Shortcuts (App Intent, runs in the background)
+    var siriTrigger: Bool = true
+    /// v8.3: ignore a play key within 4 s after the glasses were put on or the audio route changed
+    /// (the glasses and car radios send "play" by themselves then)
+    var ignoreAutoPlayAfterDon: Bool = true
 
     // Secrets are stored in the Keychain, not in UserDefaults
     var channelToken: String = ""
@@ -141,6 +156,7 @@ struct ClaudeConfig: Codable, Equatable {
         case glassesGestures, glassesTapToTalk, glassesKeepCamera, glassesSpeech, glassesButtons, glassesPausedListen
         case tapStopsAnswer, thinkingKeepAlive, releaseGlassesAudio, closeSessionWhenNotWorn
         case idleConnection, idleOffMinutes, glassesDoubleTap, speechWatchdog, instantAnswers
+        case mediaTapTrigger, mediaNextPhoto, siriTrigger, ignoreAutoPlayAfterDon
     }
 
     var isConfigured: Bool { baseURL != nil && !channelToken.isEmpty }
@@ -215,6 +231,16 @@ struct ClaudeConfig: Codable, Equatable {
             config.glassesKeepCamera = false
             config.save()
         }
+        // Once (v8.3): "Park" was the v8.2 default and saves nothing (a paused session costs the glasses
+        // as much as a started one) – move it to the new default. A later choice of "Park" is kept.
+        let migrated83 = "rb.migrated.v83"
+        if !UserDefaults.standard.bool(forKey: migrated83) {
+            UserDefaults.standard.set(true, forKey: migrated83)
+            if config.idleConnection == .park {
+                config.idleConnection = .offUntilTrigger
+                config.save()
+            }
+        }
         return config
     }
 }
@@ -257,5 +283,9 @@ extension ClaudeConfig {
         glassesDoubleTap = try c.decodeIfPresent(Bool.self, forKey: .glassesDoubleTap) ?? defaults.glassesDoubleTap
         speechWatchdog = try c.decodeIfPresent(Bool.self, forKey: .speechWatchdog) ?? defaults.speechWatchdog
         instantAnswers = try c.decodeIfPresent(Bool.self, forKey: .instantAnswers) ?? defaults.instantAnswers
+        mediaTapTrigger = try c.decodeIfPresent(Bool.self, forKey: .mediaTapTrigger) ?? defaults.mediaTapTrigger
+        mediaNextPhoto = try c.decodeIfPresent(Bool.self, forKey: .mediaNextPhoto) ?? defaults.mediaNextPhoto
+        siriTrigger = try c.decodeIfPresent(Bool.self, forKey: .siriTrigger) ?? defaults.siriTrigger
+        ignoreAutoPlayAfterDon = try c.decodeIfPresent(Bool.self, forKey: .ignoreAutoPlayAfterDon) ?? defaults.ignoreAutoPlayAfterDon
     }
 }
