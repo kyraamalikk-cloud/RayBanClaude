@@ -126,6 +126,8 @@ final class SessionViewModel: ObservableObject {
             // The glasses take priority: if paired, they are the camera (iPhone only as a fallback)
             if rayBanManager.isRegistered { activeFrameSource = .rayBan }
             startBatteryLog()
+            // Once per process start: was the app opened by the user or woken by iOS in the background?
+            rayBanManager.logGesture(LaunchInfo.summary ?? "LAUNCH build \(Self.buildNumber) · launch details not recorded")
         }
     }
 
@@ -171,6 +173,10 @@ final class SessionViewModel: ObservableObject {
         rayBanManager.glassesSpeechEnabled = config.glassesSpeech
         rayBanManager.audioWithCamera = !config.releaseGlassesAudio
         rayBanManager.closeSessionWhenNotWorn = config.closeSessionWhenNotWorn
+        rayBanManager.idleOffMinutes = config.idleOffMinutes
+        rayBanManager.idlePolicy = config.idleConnection
+        rayBanManager.doubleTapListens = config.glassesDoubleTap
+        rayBanManager.speechWatchdogEnabled = config.speechWatchdog
         // The glasses need about a second of silence before they call a text final; the rest of the
         // pause slider is waited on top (he pauses to think – no early cut-off)
         rayBanManager.speechPauseTolerance = max(0.7, config.speechPauseThreshold - 1.0)
@@ -210,6 +216,20 @@ final class SessionViewModel: ObservableObject {
 
         // Touchpad and capture button of the glasses (like Meta AI)
         rayBanManager.onGesture = { [weak self] gesture in self?.handleGlassesGesture(gesture) }
+        // Idle policy: the glasses session is only parked while nothing is going on here
+        rayBanManager.isAppBusy = { [weak self] in
+            guard let self else { return false }
+            return self.isProcessing || self.connectingForQuestion || self.speechManager.isSpeaking
+                || self.speechManager.listenMode == .command
+                || self.state == .listening || self.state == .thinking || self.state == .speaking
+        }
+        // Camera off (photo answer done) → the audio and speech release gets its chance again
+        rayBanManager.$isRunning
+            .removeDuplicates()
+            .dropFirst()
+            .filter { !$0 }
+            .sink { [weak self] _ in self?.scheduleGlassesAudioRelease() }
+            .store(in: &cancellables)
         // Glasses on → mic open (idle); glasses off / folded → mic closed, orange dot gone
         rayBanManager.onWornChanged = { [weak self] _ in
             guard let self, !self.speechManager.isSpeaking, !self.speechManager.isListening,
@@ -515,27 +535,66 @@ final class SessionViewModel: ObservableObject {
     }
 
     private var audioReleaseTask: Task<Void, Never>?
+    /// The release keeps trying this long, then gives up with a log line
+    private let audioReleaseMaxWait: TimeInterval = 600
+
+    /// What still needs the glasses' audio or speech right now (nil = the app is really idle)
+    private var audioBusyReason: String? {
+        if speechManager.isSpeaking || state == .speaking { return "speaking" }
+        if speechManager.listenMode == .command || rayBanManager.isListeningOnGlasses || state == .listening { return "listening" }
+        if isProcessing || state == .thinking { return "thinking" }
+        if rayBanManager.isRunning { return "camera on" }
+        return nil
+    }
 
     /// Battery saver: 4 s after the last activity, end the audio session so the glasses leave Bluetooth
-    /// call mode (HFP). Speaking, listening and the camera switch it on again by themselves
-    /// (configureForVoiceChat). Skipped while the mic is held, the wake word listens, Claude thinks
-    /// (keep-awake sound) or an answer plays.
+    /// call mode (HFP), and give the glasses' speech recognizer back. Speaking, listening and the camera
+    /// switch audio on again by themselves (configureForVoiceChat).
+    /// v8.2: it used to look once and give up when anything was still going on (camera still on after a
+    /// photo answer → speech and call mode stayed on for 42 min). Now it tries again until the app is
+    /// really idle, for at most `audioReleaseMaxWait`. Not while the mic is held or the wake word listens –
+    /// those keep the audio on purpose.
     private func scheduleGlassesAudioRelease() {
         audioReleaseTask?.cancel()
+        // Idle policy (park / off when idle): the idle clock of the glasses session starts with the same event
+        rayBanManager.appMayBeIdle()
         guard config.releaseGlassesAudio else { return }
         audioReleaseTask = Task { @MainActor [weak self] in
-            try? await Task.sleep(nanoseconds: 4_000_000_000)
-            guard let self, !Task.isCancelled, self.config.releaseGlassesAudio,
-                  !self.speechManager.isSpeaking, !self.speechManager.isListening, !self.speechManager.holdingIdle,
-                  !self.isProcessing, !self.rayBanManager.isRunning, !self.rayBanManager.isListeningOnGlasses,
-                  self.state != .listening, self.state != .speaking, self.state != .thinking else { return }
-            // Also give the speech recognizer of the glasses back (it stayed attached after every question)
-            self.rayBanManager.releaseIdleSpeech()
-            guard !AudioSessionManager.shared.released else { return } // nothing was switched on since
-            if AudioSessionManager.shared.deactivate() {
-                self.rayBanManager.logGesture("Glasses audio released (battery saver)")
-            } else {
-                self.rayBanManager.logGesture("Glasses audio NOT released – iOS refused (audio still running)")
+            let begun = Date()
+            var noted = false
+            var wait: UInt64 = 4_000_000_000
+            while !Task.isCancelled {
+                try? await Task.sleep(nanoseconds: wait)
+                guard let self, !Task.isCancelled, self.config.releaseGlassesAudio else { return }
+                if self.speechManager.holdingIdle || self.speechManager.listenMode == .standby { return }
+                wait = 2_000_000_000
+                let waited = Date().timeIntervalSince(begun)
+                if let busy = self.audioBusyReason {
+                    if waited > self.audioReleaseMaxWait {
+                        self.rayBanManager.logGesture("Glasses audio NOT released – still busy after \(Int(waited / 60)) min (\(busy))")
+                        return
+                    }
+                    if !noted {
+                        noted = true
+                        self.rayBanManager.logGesture("Glasses audio release waits (\(busy)) – trying again until idle")
+                    }
+                    continue
+                }
+                // Also give the speech recognizer of the glasses back (it stayed attached after every question)
+                self.rayBanManager.releaseIdleSpeech()
+                guard !AudioSessionManager.shared.released else { return } // nothing was switched on since
+                if AudioSessionManager.shared.deactivate() {
+                    self.rayBanManager.logGesture("Glasses audio released (battery saver)")
+                    return
+                }
+                if waited > self.audioReleaseMaxWait {
+                    self.rayBanManager.logGesture("Glasses audio NOT released – iOS still refuses after \(Int(waited / 60)) min")
+                    return
+                }
+                if !noted {
+                    noted = true
+                    self.rayBanManager.logGesture("Glasses audio NOT released – iOS refused (audio still running), trying again")
+                }
             }
         }
     }
@@ -554,7 +613,11 @@ final class SessionViewModel: ObservableObject {
                 if state == .standby || state == .listening { state = .idle }
             }
         case .active:
-            Task { await phoneActions.refreshTimers() }
+            Task {
+                await phoneActions.refreshTimers()
+                // Asked here, with the app open: from the glasses (background) iOS cannot show the question
+                await phoneActions.requestNotificationPermissionIfNeeded()
+            }
             bridge.reconnectIfDropped()
             // If the glasses were released before suspending, the gestures come back now
             if activeFrameSource == .rayBan, canTalk {
@@ -850,6 +913,15 @@ final class SessionViewModel: ObservableObject {
             goIdle()
             return
         }
+        // Instant answers (time, date, "can you hear me"): spoken by the iPhone at once, Claude is not asked
+        if config.instantAnswers, let answer = InstantAnswer.reply(to: text, language: config.speechLanguage) {
+            rayBanManager.logGesture("Instant answer (local, not sent to Claude): \(answer)")
+            transcript.append(TranscriptMessage(role: .user, text: text))
+            transcript.append(TranscriptMessage(role: .assistant, text: answer))
+            currentTranscription = ""
+            speak(answer, audioPath: nil)
+            return
+        }
         guard !isProcessing, !connectingForQuestion else {
             notice = "Claude is still answering – wait a moment"
             goIdle()
@@ -1104,6 +1176,8 @@ final class SessionViewModel: ObservableObject {
         speechManager.stopThinkingKeepAlive()
         endThinkingBackgroundTime()
         if state == .thinking { state = restingState }
+        // Error paths end here without goIdle(): the release must get its chance all the same
+        scheduleGlassesAudioRelease()
     }
 
     private var thinkingBackgroundTask: UIBackgroundTaskIdentifier = .invalid
@@ -1170,6 +1244,7 @@ final class SessionViewModel: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
         }
+        scheduleGlassesAudioRelease()
     }
 
     // MARK: - Phone actions (tool phone_action)
@@ -1185,6 +1260,7 @@ final class SessionViewModel: ObservableObject {
         } catch {
             errorMessage = error.localizedDescription
         }
+        scheduleGlassesAudioRelease()
     }
 
     func confirmAction(_ option: ActionConfirmation.Option) {
@@ -1269,5 +1345,57 @@ final class SessionViewModel: ObservableObject {
         lastGatewayMode = nil
         gatewayMemorySent = false
         errorMessage = nil
+    }
+}
+
+// MARK: - Instant answers (v8.2)
+
+/// Questions the iPhone answers by itself. Only when the whole sentence is one of them – "what time is
+/// it in Tokyo" still goes to Claude.
+enum InstantAnswer {
+    private static let timeQuestions: Set<String> = [
+        "what time is it", "whats the time", "what is the time", "tell me the time", "can you tell me the time",
+        "whats the current time", "what is the current time", "current time", "do you know what time it is",
+    ]
+    private static let dateQuestions: Set<String> = [
+        "whats the date", "what is the date", "whats todays date", "what is todays date", "what date is it",
+        "tell me the date", "what day is it", "what day is", "whats the day", "what is the day", "which day is it",
+        "what day of the week is it",
+    ]
+    private static let hearQuestions: Set<String> = [
+        "can you hear me", "do you hear me", "hello can you hear me", "test can you hear me",
+        "testing can you hear me", "are you there", "hello are you there", "are you listening",
+    ]
+    /// Filler words at the start and the end that do not change the question
+    private static let leadWords: Set<String> = ["hey", "hi", "ok", "okay", "claude", "so", "and", "please", "um", "uh"]
+    private static let trailWords: Set<String> = ["please", "now", "right", "today", "claude", "currently", "thanks"]
+
+    static func reply(to text: String, language: String, now: Date = Date()) -> String? {
+        let question = normalize(text)
+        guard !question.isEmpty else { return nil }
+        if hearQuestions.contains(question) { return "Yes, I can hear you." }
+        let isTime = timeQuestions.contains(question)
+        guard isTime || dateQuestions.contains(question) else { return nil }
+        let formatter = DateFormatter()
+        formatter.locale = Locale(identifier: language.hasPrefix("en") ? language.replacingOccurrences(of: "-", with: "_") : "en_US")
+        if isTime {
+            formatter.dateStyle = .none
+            formatter.timeStyle = .short
+        } else {
+            formatter.setLocalizedDateFormatFromTemplate("EEEEMMMMd")
+        }
+        return "It's \(formatter.string(from: now))."
+    }
+
+    /// Lower case, no punctuation, no filler words at either end: "Hey Claude, what's the time now?" → "whats the time"
+    static func normalize(_ text: String) -> String {
+        var words = text.lowercased()
+            .replacingOccurrences(of: "'", with: "")
+            .replacingOccurrences(of: "\u{2019}", with: "")
+            .components(separatedBy: CharacterSet.alphanumerics.inverted)
+            .filter { !$0.isEmpty }
+        while let first = words.first, leadWords.contains(first) { words.removeFirst() }
+        while let last = words.last, trailWords.contains(last) { words.removeLast() }
+        return words.joined(separator: " ")
     }
 }
