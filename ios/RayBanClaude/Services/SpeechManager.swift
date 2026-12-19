@@ -135,6 +135,13 @@ final class SpeechManager: NSObject, ObservableObject {
     var onWakeWord: (() -> Void)?
     /// Speech output finished naturally (not on cancellation)
     var onSpeechFinished: (() -> Void)?
+    /// The voice audio of an answer really started to play (v8.4, for the timing line)
+    var onAudioStarted: (() -> Void)?
+
+    /// Called right after `AudioDataPlayer.play`: it starts at once or reports a failure
+    private func noteAudioStarted() {
+        if isSpeaking, !AudioDataPlayer.shared.isIdle { onAudioStarted?() }
+    }
     /// Short diagnostic note when the PC's voice audio could not be used (shown in the transcript)
     var onVoiceNote: ((String) -> Void)?
     /// Command listening ended without a command (error, timeout, nothing said)
@@ -512,6 +519,7 @@ final class SpeechManager: NSObject, ObservableObject {
                     AudioDataPlayer.shared.play(data: audio, onFailure: { [weak self] reason in
                         self?.audioFailed(reason, fallbackText: text, generation: generation)
                     }, completion: { [weak self] in self?.finishSpeaking() })
+                    noteAudioStarted()
                 } catch {
                     guard isSpeaking, speakGeneration == generation else { return }
                     speakWithApple(text)
@@ -532,6 +540,7 @@ final class SpeechManager: NSObject, ObservableObject {
         AudioDataPlayer.shared.play(data: data, onFailure: { [weak self] reason in
             self?.audioFailed(reason, fallbackText: fallbackText, generation: generation)
         }, completion: { [weak self] in self?.finishSpeaking() })
+        noteAudioStarted()
     }
 
     /// The voice audio could not be started: note it (visible in the transcript) and try the iPhone voice
@@ -603,6 +612,7 @@ final class SpeechManager: NSObject, ObservableObject {
                 AudioDataPlayer.shared.play(data: data, onFailure: { [weak self] reason in
                     self?.audioFailed(reason, fallbackText: fallbackText, generation: generation)
                 }, completion: { [weak self] in self?.finishSpeaking() })
+                noteAudioStarted()
             } catch {
                 print("[Speech] Audio from the PC could not be played (\(error.localizedDescription)) – iPhone voice")
                 guard isSpeaking, speakGeneration == generation else { return }
@@ -649,6 +659,10 @@ final class SpeechManager: NSObject, ObservableObject {
 }
 
 extension SpeechManager: AVSpeechSynthesizerDelegate {
+    nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didStart utterance: AVSpeechUtterance) {
+        Task { @MainActor in self.onAudioStarted?() }
+    }
+
     nonisolated func speechSynthesizer(_ synthesizer: AVSpeechSynthesizer, didFinish utterance: AVSpeechUtterance) {
         Task { @MainActor in self.finishSpeaking() }
     }
