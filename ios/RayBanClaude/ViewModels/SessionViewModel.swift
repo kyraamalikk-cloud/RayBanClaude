@@ -710,7 +710,8 @@ final class SessionViewModel: ObservableObject {
             UINotificationFeedbackGenerator().notificationOccurred(.warning)
             let text = timer.isAlarm ? "Alarm: \(timer.label)." : "Your timer \(timer.label) has finished."
             self?.transcript.append(TranscriptMessage(role: .system, text: "⏱ \(text)"))
-            self?.speak(text, audioPath: nil)
+            // Same voice as Claude's answers (bundled); the name of the timer is in the transcript and the notification
+            self?.speak(timer.isAlarm ? VoiceClip.alarm : VoiceClip.timer, audioPath: nil)
         }
     }
 
@@ -1231,7 +1232,7 @@ final class SessionViewModel: ObservableObject {
             goIdle()
             return
         }
-        // Instant answers (time, date, "can you hear me"): spoken by the iPhone at once, Claude is not asked
+        // Off by default since v9: the PC answers these at once in Claude's voice (the iPhone voice sounds bad)
         if config.instantAnswers, let answer = InstantAnswer.reply(to: text, language: config.speechLanguage) {
             rayBanManager.logGesture("Instant answer (local, not sent to Claude): \(answer)")
             transcript.append(TranscriptMessage(role: .user, text: text))
@@ -1483,7 +1484,7 @@ final class SessionViewModel: ObservableObject {
         audioReleaseTask?.cancel()
         state = .speaking
         speakingNote = false
-        if let audioData {
+        if let audioData = audioData ?? (audioPath == nil ? VoiceClip.audio(for: text) : nil) {
             speechManager.playAudioData(audioData, fallbackText: text)
         } else if let audioPath, let request = bridge.fileRequest(audioPath) {
             speechManager.playRemoteAudio(request: request, fallbackText: text)
