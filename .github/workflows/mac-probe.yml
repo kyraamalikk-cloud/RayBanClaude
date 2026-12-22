@@ -1,0 +1,24 @@
+# Small test: which GitHub Mac types does this repo get, and which Xcode versions do they have?
+# Builds nothing. Can be deleted when the app builds work again.
+name: Mac probe
+
+on:
+  push:
+    branches: [main]
+    paths: [".github/workflows/mac-probe.yml"]
+  workflow_dispatch:
+
+permissions:
+  contents: read
+
+jobs:
+  probe:
+    name: Probe (${{ matrix.os }})
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [macos-14, macos-15, macos-15-intel]
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 5
+    steps:
+      - run: sw_vers; uname -m; ls -d /Applications/Xcode*.app
