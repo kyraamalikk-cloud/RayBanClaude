@@ -433,7 +433,7 @@ struct SettingsView: View {
         Section {
             Toggle("Wake word \"Hey Claude\"", isOn: $viewModel.config.wakeWordEnabled)
             Toggle("Keep listening after an answer", isOn: $viewModel.config.autoListen)
-            Toggle("Instant answers (time, date, \"can you hear me\")", isOn: $viewModel.config.instantAnswers)
+            Toggle("Time and date without the PC (iPhone voice)", isOn: $viewModel.config.instantAnswers)
             Toggle("Listen when the iPhone is locked", isOn: $viewModel.config.listenWhenLocked)
             Toggle("Keep the display on", isOn: $viewModel.config.keepScreenOn)
         } header: {
