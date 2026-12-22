@@ -114,8 +114,9 @@ struct ClaudeConfig: Codable, Equatable {
     var glassesDoubleTap: Bool = true
     /// Restart the glasses' speech recognizer once when it stays silent for about 50 s (Meta known issue)
     var speechWatchdog: Bool = true
-    /// "What time is it", "what's the date", "can you hear me" are answered on the iPhone, without Claude
-    var instantAnswers: Bool = true
+    /// "What time is it", "what's the date", "can you hear me" are answered on the iPhone with the iPhone voice.
+    /// Off since v9: the PC answers them in about 0.2 s in Claude's voice.
+    var instantAnswers: Bool = false
     /// v8.3 "Tap = Claude (media key)": with no glasses session the touchpad tap is a play/pause media key.
     /// The app holds "Now Playing" (paused, silent), so iOS hands the tap to it and Claude starts.
     var mediaTapTrigger: Bool = true
@@ -158,7 +159,9 @@ struct ClaudeConfig: Codable, Equatable {
         case directModel, directFallback, webSearchEnabled, memoryEnabled, listenWhenLocked, keepScreenOn
         case glassesGestures, glassesTapToTalk, glassesKeepCamera, glassesSpeech, glassesButtons, glassesPausedListen
         case tapStopsAnswer, thinkingKeepAlive, releaseGlassesAudio, closeSessionWhenNotWorn
-        case idleConnection, idleOffMinutes, glassesDoubleTap, speechWatchdog, instantAnswers
+        case idleConnection, idleOffMinutes, glassesDoubleTap, speechWatchdog
+        /// New name in v9, so that the old saved "on" does not bring the iPhone voice back
+        case instantAnswers = "instantAnswersOnPhone"
         case mediaTapTrigger, mediaNextPhoto, siriTrigger, ignoreAutoPlayAfterDon, listenBeep
     }
 
