@@ -238,9 +238,9 @@ final class SessionViewModel: ObservableObject {
         rayBanManager.idlePolicy = config.idleConnection
         rayBanManager.doubleTapListens = config.glassesDoubleTap
         rayBanManager.speechWatchdogEnabled = config.speechWatchdog
-        // The glasses need about a second of silence before they call a text final; the rest of the
-        // pause slider is waited on top (he pauses to think – no early cut-off)
-        rayBanManager.speechPauseTolerance = max(0.7, config.speechPauseThreshold - 1.0)
+        // The glasses themselves need 2.0 s of silence before they call a text final (measured: 32 questions,
+        // 1.7-2.6 s; he never went on talking after a final). Only the rest of the pause slider is waited on top.
+        rayBanManager.speechPauseTolerance = max(0.2, config.speechPauseThreshold - 2.0)
         rayBanManager.pausedListenTest = config.glassesPausedListen
         rayBanManager.gesturesEnabled = config.glassesGestures
         // v8.3: the touchpad tap as a media key (works with no glasses session)
