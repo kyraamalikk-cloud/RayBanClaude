@@ -1,5 +1,6 @@
 # XcodeGen project description – the .xcodeproj is generated from it:
 #   brew install xcodegen && cd ios && xcodegen generate
+# App v9.1 (build 17)
 name: RayBanClaude
 options:
   bundleIdPrefix: com.raybanclaude
